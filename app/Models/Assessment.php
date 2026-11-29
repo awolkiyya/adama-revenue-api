@@ -44,6 +44,7 @@ class Assessment extends Model
     */
 
     protected $fillable = [
+        'assessment_date', // Added
         'assessment_number',
         'source_type',
         'citizen_id',
@@ -70,6 +71,7 @@ class Assessment extends Model
     protected function casts(): array
     {
         return [
+            'assessment_date' => 'date', // Added
             'submitted_at' => 'datetime',
             'decided_at' => 'datetime',
             'approved_at' => 'datetime',

@@ -1,86 +1,166 @@
+
 #!/usr/bin/env bash
+
+# ============================================================
+# ADAMA MUNICIPAL REVENUE
+# CERTBOT DEPLOYMENT HOOK
+# DOMAIN-BASED SSL
+# PRODUCTION + STAGING
+# ============================================================
 
 set -Eeuo pipefail
 
-# ============================================================
-# ADAMA MUNICIPAL REVENUE - NGINX CERTIFICATE DEPLOYMENT HOOK
-# ============================================================
+# ------------------------------------------------------------
+# 1. Configuration
+# ------------------------------------------------------------
 
-COMPOSE_PROJECT="{{ ssl_gateway_compose_project }}"
-COMPOSE_FILE="{{ ssl_gateway_compose_file }}"
-NGINX_SERVICE="{{ ssl_gateway_service }}"
+CERTIFICATE_NAME="{{ ssl_certificate_name }}"
+
+CERTIFICATE_LIVE_DIR="{{ ssl_certificate_live_dir }}"
+CERTIFICATE_FULLCHAIN="{{ ssl_certificate_fullchain }}"
+CERTIFICATE_PRIVATE_KEY="{{ ssl_certificate_private_key }}"
+
+GATEWAY_CONTAINER="{{ ssl_gateway_container }}"
+GATEWAY_SERVICE="{{ ssl_gateway_service }}"
+GATEWAY_COMPOSE_PROJECT="{{ ssl_gateway_compose_project }}"
+GATEWAY_COMPOSE_FILE="{{ ssl_gateway_compose_file }}"
+
+DOCKER_BIN="/usr/bin/docker"
+OPENSSL_BIN="/usr/bin/openssl"
+LOGGER_BIN="/usr/bin/logger"
+
+LOG_TAG="adama-certbot-deploy"
+
+# ------------------------------------------------------------
+# 2. Logging
+# ------------------------------------------------------------
 
 log() {
-    printf '[adama-certbot-deploy] %s\n' "$1"
+    echo "[$(date --iso-8601=seconds)] $*"
+    "$LOGGER_BIN" -t "$LOG_TAG" -- "$*" || true
 }
 
 fail() {
-    log "ERROR: $1"
+    log "ERROR: $*"
     exit 1
 }
 
-# 1. Verify Docker executable.
-if ! command -v docker >/dev/null 2>&1; then
-    fail "Docker executable was not found."
-fi
+# ------------------------------------------------------------
+# 3. Validate required commands
+# ------------------------------------------------------------
 
-# 2. Verify gateway Compose file.
-if [[ ! -f "$COMPOSE_FILE" ]]; then
-    fail "Gateway Compose file does not exist: $COMPOSE_FILE"
-fi
+for command in "$DOCKER_BIN" "$OPENSSL_BIN"; do
+    [[ -x "$command" ]] || fail "Required executable not found: $command"
+done
 
-# 3. Check Docker daemon.
-if ! docker info >/dev/null 2>&1; then
-    fail "Docker daemon is unavailable. Certificate deployment cannot continue."
-fi
+# ------------------------------------------------------------
+# 4. Validate certificate files
+# ------------------------------------------------------------
 
-# 4. Validate Compose configuration.
-log "Validating gateway Compose configuration..."
+[[ -f "$CERTIFICATE_FULLCHAIN" ]] \
+    || fail "Certificate fullchain not found: $CERTIFICATE_FULLCHAIN"
 
-if ! docker compose \
-    -p "$COMPOSE_PROJECT" \
-    -f "$COMPOSE_FILE" \
-    config --quiet; then
-    fail "Gateway Compose configuration is invalid."
-fi
+[[ -f "$CERTIFICATE_PRIVATE_KEY" ]] \
+    || fail "Certificate private key not found: $CERTIFICATE_PRIVATE_KEY"
 
-# 5. Resolve the current Nginx container dynamically.
-log "Locating Nginx gateway container..."
+# ------------------------------------------------------------
+# 5. Validate certificate identity and expiration
+# ------------------------------------------------------------
 
-CONTAINER_ID="$(
-    docker compose \
-        -p "$COMPOSE_PROJECT" \
-        -f "$COMPOSE_FILE" \
-        ps -q "$NGINX_SERVICE"
+"$OPENSSL_BIN" x509 \
+    -in "$CERTIFICATE_FULLCHAIN" \
+    -noout \
+    -checkend 0 \
+    || fail "Renewed certificate is expired or invalid."
+
+{% for domain in ssl_certificate_domains %}
+"$OPENSSL_BIN" x509 \
+    -in "$CERTIFICATE_FULLCHAIN" \
+    -noout \
+    -checkhost "{{ domain }}" \
+    || fail "Certificate does not cover {{ domain }}."
+{% endfor %}
+
+# ------------------------------------------------------------
+# 6. Validate certificate and private key match
+# ------------------------------------------------------------
+
+CERT_PUBLIC_KEY="$(
+    "$OPENSSL_BIN" x509 \
+        -in "$CERTIFICATE_FULLCHAIN" \
+        -pubkey \
+        -noout |
+    "$OPENSSL_BIN" pkey -pubin -outform DER |
+    "$OPENSSL_BIN" dgst -sha256
 )"
 
-if [[ -z "$CONTAINER_ID" ]]; then
-    fail "Nginx gateway container was not found or is not running."
-fi
+PRIVATE_PUBLIC_KEY="$(
+    "$OPENSSL_BIN" pkey \
+        -in "$CERTIFICATE_PRIVATE_KEY" \
+        -pubout \
+        -outform DER |
+    "$OPENSSL_BIN" dgst -sha256
+)"
 
-# 6. Verify the exact container state.
-RUNNING="$(
-    docker inspect \
-        --format '{% raw %}{{.State.Running}}{% endraw %}' \
+[[ "$CERT_PUBLIC_KEY" == "$PRIVATE_PUBLIC_KEY" ]] \
+    || fail "Certificate and private key do not match."
+
+# ------------------------------------------------------------
+# 7. Validate Docker Compose configuration
+# ------------------------------------------------------------
+
+[[ -f "$GATEWAY_COMPOSE_FILE" ]] \
+    || fail "Gateway Compose file not found: $GATEWAY_COMPOSE_FILE"
+
+"$DOCKER_BIN" compose \
+    -p "$GATEWAY_COMPOSE_PROJECT" \
+    -f "$GATEWAY_COMPOSE_FILE" \
+    config --quiet \
+    || fail "Gateway Docker Compose configuration is invalid."
+
+# ------------------------------------------------------------
+# 8. Validate gateway container
+# ------------------------------------------------------------
+
+CONTAINER_ID="$(
+    "$DOCKER_BIN" compose \
+        -p "$GATEWAY_COMPOSE_PROJECT" \
+        -f "$GATEWAY_COMPOSE_FILE" \
+        ps -q "$GATEWAY_SERVICE"
+)"
+
+[[ -n "$CONTAINER_ID" ]] \
+    || fail "Gateway service container was not found."
+
+CONTAINER_STATE="$(
+    "$DOCKER_BIN" inspect \
+        --format '{% raw %}{{.State.Status}}{% endraw %}' \
         "$CONTAINER_ID"
 )"
 
-if [[ "$RUNNING" != "true" ]]; then
-    fail "Nginx gateway container is not running."
-fi
+[[ "$CONTAINER_STATE" == "running" ]] \
+    || fail "Gateway container is not running: $CONTAINER_STATE"
 
-# 7. Validate Nginx configuration inside the resolved container.
-log "Testing Nginx configuration..."
+# ------------------------------------------------------------
+# 9. Test Nginx configuration
+# ------------------------------------------------------------
 
-if ! docker exec "$CONTAINER_ID" nginx -t; then
-    fail "Nginx configuration test failed. Reload aborted."
-fi
+"$DOCKER_BIN" exec "$CONTAINER_ID" nginx -t \
+    || fail "Nginx configuration validation failed."
 
-# 8. Reload the same validated container without restarting it.
-log "Reloading Nginx..."
+# ------------------------------------------------------------
+# 10. Reload Nginx
+# ------------------------------------------------------------
 
-if ! docker exec "$CONTAINER_ID" nginx -s reload; then
-    fail "Nginx reload failed."
-fi
+"$DOCKER_BIN" exec "$CONTAINER_ID" nginx -s reload \
+    || fail "Nginx reload failed."
 
-log "Nginx successfully reloaded."
+# ------------------------------------------------------------
+# 11. Log successful deployment
+# ------------------------------------------------------------
+
+log "Successfully deployed renewed certificate: $CERTIFICATE_NAME"
+
+log "Certificate domains: {{ ssl_certificate_domains | join(', ') }}"
+
+log "Nginx gateway reloaded successfully."

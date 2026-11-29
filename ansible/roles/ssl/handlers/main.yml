@@ -1,5 +1,13 @@
 
 ---
-- name: Reload systemd configuration
+# ============================================================
+# ADAMA MUNICIPAL REVENUE
+# SSL ROLE HANDLERS
+# DOMAIN-BASED HTTPS
+# ============================================================
+
+# 1. Reload systemd after SSL service or timer changes.
+
+- name: Reload systemd daemon
   ansible.builtin.systemd:
     daemon_reload: true

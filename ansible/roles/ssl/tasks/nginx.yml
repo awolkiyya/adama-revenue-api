@@ -2,22 +2,24 @@
 ---
 # ============================================================
 # ADAMA MUNICIPAL REVENUE
-# NGINX GATEWAY AND PRODUCTION CERTIFICATE VALIDATION
+# NGINX GATEWAY AND DOMAIN CERTIFICATE VALIDATION
+# PRODUCTION + STAGING
 # ============================================================
 
 # 1. Ensure production certificate environment.
 
-- name: Ensure production certificate is selected
+- name: Ensure production certificate environment is selected
   ansible.builtin.assert:
     that:
       - not (ssl_certbot_staging | bool)
     fail_msg: >-
-      Nginx production validation requires a production certificate.
+      Nginx production validation requires
+      a production Let's Encrypt certificate.
 
 
 # 2. Check production certificate fullchain.
 
-- name: Check production certificate fullchain
+- name: Check domain certificate fullchain
   ansible.builtin.stat:
     path: "{{ ssl_certificate_fullchain }}"
     follow: true
@@ -26,7 +28,7 @@
 
 # 3. Check production certificate private key.
 
-- name: Check production certificate private key
+- name: Check domain certificate private key
   ansible.builtin.stat:
     path: "{{ ssl_certificate_private_key }}"
     follow: true
@@ -35,7 +37,7 @@
 
 # 4. Verify certificate files.
 
-- name: Verify production certificate files exist
+- name: Verify domain certificate files exist
   ansible.builtin.assert:
     that:
       - ssl_nginx_fullchain.stat.exists
@@ -43,14 +45,14 @@
       - ssl_nginx_private_key.stat.exists
       - ssl_nginx_private_key.stat.isreg
     fail_msg: >-
-      Production certificate files are missing or invalid.
+      Production domain certificate files are missing or invalid.
       Expected fullchain: {{ ssl_certificate_fullchain }}
       Expected private key: {{ ssl_certificate_private_key }}
 
 
 # 5. Verify certificate expiration.
 
-- name: Validate production certificate expiration
+- name: Validate domain certificate expiration
   ansible.builtin.command:
     argv:
       - openssl
@@ -63,18 +65,20 @@
   changed_when: false
 
 
-# 6. Verify certificate IP address.
+# 6. Verify certificate covers every configured hostname.
 
-- name: Validate production certificate IP address
+- name: Validate production and staging certificate hostnames
   ansible.builtin.command:
     argv:
       - openssl
       - x509
       - -in
       - "{{ ssl_certificate_fullchain }}"
-      - -checkip
-      - "{{ ssl_certificate_ip }}"
+      - -checkhost
+      - "{{ item }}"
       - -noout
+  loop: "{{ ssl_certificate_domains }}"
+  register: ssl_nginx_domain_checks
   changed_when: false
 
 
@@ -178,14 +182,15 @@
   changed_when: false
 
 
-# 14. Display validation summary.
+# 14. Display domain certificate and gateway summary.
 
 - name: Display Nginx gateway validation summary
   ansible.builtin.debug:
     msg:
-      - "Production certificate: verified"
-      - "Certificate IP: {{ ssl_certificate_ip }}"
+      - "Certificate type: DNS SAN"
+      - "Certificate domains: {{ ssl_certificate_domains | join(', ') }}"
       - "Certificate expiration: valid"
+      - "Hostname verification: passed"
       - "Gateway Compose file: {{ ssl_gateway_compose_file }}"
       - "Gateway service: {{ ssl_gateway_service }}"
       - "Gateway container ID: {{ ssl_gateway_container_id.stdout | trim }}"

@@ -1,18 +1,32 @@
 
+# ============================================================
+# ADAMA MUNICIPAL REVENUE
+# CERTBOT AUTOMATIC RENEWAL TIMER
+# DOMAIN-BASED SSL
+# PRODUCTION + STAGING
+# ============================================================
+
 [Unit]
-Description=Adama Municipal Revenue - Scheduled Let's Encrypt Certificate Renewal
+Description=Adama Municipal Revenue - SSL Certificate Renewal Schedule
 
 [Timer]
-# Run renewal checks twice daily.
+
+# ------------------------------------------------------------
+# Renewal schedule
+# ------------------------------------------------------------
+
 OnCalendar={{ ssl_certbot_renewal_calendar }}
 
-# Spread renewal checks to avoid synchronized requests.
+# Randomized delay to avoid synchronized renewal requests.
 RandomizedDelaySec={{ ssl_certbot_renewal_random_delay }}
 
-# Run missed checks after the server becomes available.
+# Run missed renewal events after server downtime.
 Persistent=true
 
-# Execute the dedicated renewal service.
+# ------------------------------------------------------------
+# Timer execution
+# ------------------------------------------------------------
+
 Unit={{ ssl_certbot_service }}
 
 [Install]

@@ -1,38 +1,46 @@
 
 ---
 # ============================================================
-# ADAMA MUNICIPAL REVENUE - PRODUCTION CERTIFICATE ISSUANCE
-# Let's Encrypt IP Address Certificate
+# ADAMA MUNICIPAL REVENUE
+# DOMAIN-BASED TLS CERTIFICATE ISSUANCE
+# LET'S ENCRYPT PRODUCTION
+# PRODUCTION + STAGING SAN CERTIFICATE
 # ============================================================
 
 # 1. Validate production certificate configuration.
 
-- name: Validate SSL certificate configuration
+- name: Validate production SSL certificate configuration
   ansible.builtin.assert:
     that:
-      - ssl_certificate_ip | length > 0
+      - ssl_certificate_domains | length >= 1
+      - ssl_certificate_name | length > 0
       - ssl_email | length > 0
       - "'@' in ssl_email"
       - ssl_certbot_profile == "shortlived"
       - not (ssl_certbot_staging | bool)
     fail_msg: >-
       Invalid production SSL configuration.
-      Configure a valid IP address, real email address,
-      shortlived profile, and production ACME environment.
+      Configure valid DNS domains, certificate name,
+      email address, shortlived profile, and production ACME environment.
+
 
 # 2. Select production ACME server.
 
-- name: Select ACME server
+- name: Select production ACME server
   ansible.builtin.set_fact:
     ssl_certbot_selected_server: "{{ ssl_certbot_production_server }}"
 
-# 3. Inspect existing certificate and private key.
 
-- name: Check existing certificate
+# 3. Inspect existing certificate.
+
+- name: Check existing domain certificate
   ansible.builtin.stat:
     path: "{{ ssl_certificate_fullchain }}"
     follow: true
   register: ssl_existing_certificate
+
+
+# 4. Inspect existing private key.
 
 - name: Check existing certificate private key
   ansible.builtin.stat:
@@ -40,7 +48,8 @@
     follow: true
   register: ssl_existing_private_key
 
-# 4. Check existing certificate expiration.
+
+# 5. Check existing certificate expiration.
 
 - name: Check existing certificate expiration
   ansible.builtin.command:
@@ -59,26 +68,29 @@
     - ssl_existing_certificate.stat.exists
     - ssl_existing_certificate.stat.isreg
 
-# 5. Verify existing certificate covers the configured IP.
 
-- name: Check existing certificate IP address
+# 6. Verify every configured DNS domain.
+
+- name: Check existing certificate DNS domains
   ansible.builtin.command:
     argv:
       - openssl
       - x509
       - -in
       - "{{ ssl_certificate_fullchain }}"
-      - -checkip
-      - "{{ ssl_certificate_ip }}"
+      - -checkhost
+      - "{{ item }}"
       - -noout
-  register: ssl_existing_ip_check
+  loop: "{{ ssl_certificate_domains }}"
+  register: ssl_existing_domain_checks
   changed_when: false
   failed_when: false
   when:
     - ssl_existing_certificate.stat.exists
     - ssl_existing_certificate.stat.isreg
 
-# 6. Extract existing certificate public key.
+
+# 7. Extract existing certificate public key.
 
 - name: Extract existing certificate public key
   ansible.builtin.command:
@@ -96,7 +108,8 @@
     - ssl_existing_certificate.stat.exists
     - ssl_existing_certificate.stat.isreg
 
-# 7. Extract public key from existing private key.
+
+# 8. Extract public key from existing private key.
 
 - name: Extract existing private key public component
   ansible.builtin.command:
@@ -113,9 +126,10 @@
     - ssl_existing_private_key.stat.exists
     - ssl_existing_private_key.stat.isreg
 
-# 8. Determine whether existing certificate can be reused.
 
-- name: Determine existing certificate validity
+# 9. Determine whether the existing certificate is reusable.
+
+- name: Determine existing domain certificate validity
   ansible.builtin.set_fact:
     ssl_existing_certificate_valid: >-
       {{
@@ -129,7 +143,14 @@
         and
         (ssl_certificate_expiration.rc | default(1) == 0)
         and
-        (ssl_existing_ip_check.rc | default(1) == 0)
+        (
+          ssl_existing_domain_checks.results | default([])
+          | selectattr('rc', 'equalto', 0)
+          | list
+          | length
+          ==
+          ssl_certificate_domains | length
+        )
         and
         (ssl_existing_cert_public_key.rc | default(1) == 0)
         and
@@ -142,9 +163,10 @@
         )
       }}
 
-# 9. Request certificate if no valid matching certificate exists.
 
-- name: Request Let's Encrypt IP address certificate
+# 10. Request DNS SAN certificate if no valid certificate exists.
+
+- name: Request Let's Encrypt domain SAN certificate
   ansible.builtin.command:
     argv:
       - "{{ ssl_certbot_binary }}"
@@ -158,8 +180,8 @@
       - --webroot
       - --webroot-path
       - "{{ ssl_webroot_dir }}"
-      - --ip-address
-      - "{{ ssl_certificate_ip }}"
+      - --domains
+      - "{{ ssl_certificate_domains | join(',') }}"
       - --cert-name
       - "{{ ssl_certificate_name }}"
       - --config-dir
@@ -173,13 +195,15 @@
   register: ssl_certbot_issue_result
   when: not (ssl_existing_certificate_valid | bool)
 
-# 10. Verify issued certificate file.
 
-- name: Verify issued certificate exists
+# 11. Verify issued certificate exists.
+
+- name: Verify issued certificate file
   ansible.builtin.stat:
     path: "{{ ssl_certificate_fullchain }}"
     follow: true
   register: ssl_issued_certificate
+
 
 - name: Ensure certificate file exists
   ansible.builtin.assert:
@@ -187,16 +211,18 @@
       - ssl_issued_certificate.stat.exists
       - ssl_issued_certificate.stat.isreg
     fail_msg: >-
-      Certificate issuance did not produce a valid certificate file:
+      Certificate issuance did not produce a valid certificate:
       {{ ssl_certificate_fullchain }}
 
-# 11. Verify private key file.
 
-- name: Verify issued private key exists
+# 12. Verify issued private key exists.
+
+- name: Verify issued private key file
   ansible.builtin.stat:
     path: "{{ ssl_certificate_private_key }}"
     follow: true
   register: ssl_issued_private_key
+
 
 - name: Ensure private key file exists
   ansible.builtin.assert:
@@ -207,9 +233,10 @@
       Certificate private key is missing:
       {{ ssl_certificate_private_key }}
 
-# 12. Verify certificate expiration.
 
-- name: Verify certificate expiration
+# 13. Verify certificate expiration.
+
+- name: Verify issued certificate expiration
   ansible.builtin.command:
     argv:
       - openssl
@@ -221,21 +248,25 @@
       - -noout
   changed_when: false
 
-# 13. Verify certificate IP address.
 
-- name: Verify certificate IP address
+# 14. Verify all configured DNS domains.
+
+- name: Verify issued certificate DNS domains
   ansible.builtin.command:
     argv:
       - openssl
       - x509
       - -in
       - "{{ ssl_certificate_fullchain }}"
-      - -checkip
-      - "{{ ssl_certificate_ip }}"
+      - -checkhost
+      - "{{ item }}"
       - -noout
+  loop: "{{ ssl_certificate_domains }}"
+  register: ssl_final_domain_checks
   changed_when: false
 
-# 14. Extract issued certificate public key.
+
+# 15. Extract issued certificate public key.
 
 - name: Extract issued certificate public key
   ansible.builtin.command:
@@ -249,7 +280,8 @@
   register: ssl_final_cert_public_key
   changed_when: false
 
-# 15. Extract issued private key public component.
+
+# 16. Extract issued private key public component.
 
 - name: Extract issued private key public component
   ansible.builtin.command:
@@ -262,7 +294,8 @@
   register: ssl_final_private_public_key
   changed_when: false
 
-# 16. Verify certificate and private key match.
+
+# 17. Verify certificate and private key match.
 
 - name: Verify certificate and private key match
   ansible.builtin.assert:
@@ -271,18 +304,20 @@
     fail_msg: >-
       Certificate and private key do not match.
 
-# 17. Display certificate summary.
 
-- name: Display certificate summary
+# 18. Display certificate summary.
+
+- name: Display domain certificate summary
   ansible.builtin.debug:
     msg:
-      - "Certificate IP: {{ ssl_certificate_ip }}"
+      - "Certificate type: DNS SAN"
       - "Certificate name: {{ ssl_certificate_name }}"
+      - "Certificate domains: {{ ssl_certificate_domains | join(', ') }}"
       - "ACME environment: Production"
       - "ACME server: {{ ssl_certbot_selected_server }}"
       - "Certificate file: {{ ssl_certificate_fullchain }}"
       - "Private key file: {{ ssl_certificate_private_key }}"
       - "Existing valid certificate reused: {{ ssl_existing_certificate_valid }}"
-      - "IP address verification: passed"
+      - "DNS domain verification: passed"
       - "Certificate expiration verification: passed"
       - "Certificate/private key matching: passed"

@@ -1,24 +1,39 @@
 
 ---
 # ============================================================
-# ADAMA MUNICIPAL REVENUE - AUTOMATED CERTIFICATE RENEWAL
-# Production only
+# ADAMA MUNICIPAL REVENUE
+# DOMAIN-BASED SSL CERTIFICATE RENEWAL
+# PRODUCTION + STAGING
 # ============================================================
 
-# 1. Ensure this task only runs in production.
+# 1. Validate the renewal configuration.
 
-- name: Validate production renewal configuration
+- name: Validate domain-based Certbot renewal configuration
   ansible.builtin.assert:
     that:
+      - ssl_certificate_domains is defined
+      - ssl_certificate_domains is sequence
+      - ssl_certificate_domains is not string
+      - ssl_certificate_domains | length >= 1
+      - ssl_certificate_name is defined
+      - ssl_certificate_name is string
+      - ssl_certificate_name | length > 0
+      - ssl_certificate_name is match('^[A-Za-z0-9][A-Za-z0-9._-]*$')
       - not (ssl_certbot_staging | bool)
-      - ssl_certbot_profile == "shortlived"
+      - ssl_certbot_service | length > 0
+      - ssl_certbot_timer | length > 0
+      - ssl_certbot_deploy_hook | length > 0
     fail_msg: >-
-      Automatic production certificate renewal requires
-      the production ACME environment and shortlived profile.
+      Invalid production SSL renewal configuration.
+      Check certificate domains, certificate lineage name,
+      Certbot environment, service and timer settings.
+    success_msg: >-
+      Domain-based production SSL renewal configuration is valid.
 
-# 2. Discover installed systemd timer units.
 
-- name: List installed systemd timer units
+# 2. Discover existing Certbot renewal timers.
+
+- name: Discover existing systemd Certbot timers
   ansible.builtin.command:
     argv:
       - systemctl
@@ -26,99 +41,87 @@
       - --type=timer
       - --no-legend
       - --no-pager
-  register: ssl_installed_timer_units
+  register: ssl_existing_certbot_timers
   changed_when: false
 
-# 3. Disable the APT Certbot timer when installed.
 
-- name: Disable APT Certbot renewal timer
-  ansible.builtin.systemd_service:
+# 3. Disable the distribution Certbot timer when present.
+
+- name: Disable distribution Certbot renewal timer
+  ansible.builtin.systemd:
     name: certbot.timer
     enabled: false
     state: stopped
-  when:
-    - ssl_disable_apt_certbot_timer | bool
-    - "'certbot.timer' in ssl_installed_timer_units.stdout"
+  when: >-
+    'certbot.timer' in ssl_existing_certbot_timers.stdout
 
-# 4. Disable the Snap Certbot timer when installed.
+
+# 4. Disable the Snap Certbot timer when present.
 
 - name: Disable Snap Certbot renewal timer
-  ansible.builtin.systemd_service:
+  ansible.builtin.systemd:
     name: snap.certbot.renew.timer
     enabled: false
     state: stopped
-  when:
-    - ssl_disable_snap_certbot_timer | bool
-    - "'snap.certbot.renew.timer' in ssl_installed_timer_units.stdout"
+  when: >-
+    'snap.certbot.renew.timer' in ssl_existing_certbot_timers.stdout
 
-# 5. Install the certificate deployment hook.
 
-- name: Install certificate deployment hook
+# 5. Install the custom certificate deployment hook.
+
+- name: Install domain-based SSL certificate deployment hook
   ansible.builtin.template:
     src: reload-nginx.sh.j2
     dest: "{{ ssl_certbot_deploy_hook }}"
     owner: root
     group: root
     mode: "0750"
+  notify: Reload systemd daemon
+
 
 # 6. Install the dedicated Certbot renewal service.
 
-- name: Install Certbot renewal systemd service
+- name: Install Adama Certbot renewal systemd service
   ansible.builtin.template:
     src: certbot-renew.service.j2
     dest: "/etc/systemd/system/{{ ssl_certbot_service }}"
     owner: root
     group: root
     mode: "0644"
-  notify: Reload systemd configuration
+  notify: Reload systemd daemon
+
 
 # 7. Install the dedicated Certbot renewal timer.
 
-- name: Install Certbot renewal systemd timer
+- name: Install the dedicated Certbot renewal timer
   ansible.builtin.template:
     src: certbot-renew.timer.j2
     dest: "/etc/systemd/system/{{ ssl_certbot_timer }}"
     owner: root
     group: root
     mode: "0644"
-  notify: Reload systemd configuration
+  notify: Reload systemd daemon
+
 
 # 8. Apply pending systemd configuration changes.
 
-- name: Apply systemd configuration changes
+- name: Apply SSL renewal systemd configuration
   ansible.builtin.meta: flush_handlers
 
-# 9. Enable and start the custom renewal timer.
 
-- name: Enable and start Certbot renewal timer
-  ansible.builtin.systemd_service:
+# 9. Enable and start the dedicated renewal timer.
+
+- name: Enable and start Adama Certbot renewal timer
+  ansible.builtin.systemd:
     name: "{{ ssl_certbot_timer }}"
     enabled: true
     state: started
     daemon_reload: true
 
-# 10. Verify the custom timer is enabled.
 
-- name: Check Certbot renewal timer status
-  ansible.builtin.command:
-    argv:
-      - systemctl
-      - is-enabled
-      - "{{ ssl_certbot_timer }}"
-  register: ssl_renewal_timer_enabled
-  changed_when: false
+# 10. Verify the dedicated renewal timer is enabled and active.
 
-- name: Assert Certbot renewal timer is enabled
-  ansible.builtin.assert:
-    that:
-      - ssl_renewal_timer_enabled.stdout == "enabled"
-    fail_msg: >-
-      The Certbot renewal timer is not enabled:
-      {{ ssl_certbot_timer }}
-
-# 11. Verify the custom timer is active.
-
-- name: Check Certbot renewal timer activity
+- name: Check Adama Certbot renewal timer
   ansible.builtin.command:
     argv:
       - systemctl
@@ -126,28 +129,30 @@
       - "{{ ssl_certbot_timer }}"
   register: ssl_renewal_timer_active
   changed_when: false
+  failed_when: ssl_renewal_timer_active.stdout | trim != "active"
 
-- name: Assert Certbot renewal timer is active
-  ansible.builtin.assert:
-    that:
-      - ssl_renewal_timer_active.stdout == "active"
-    fail_msg: >-
-      The Certbot renewal timer is not active:
-      {{ ssl_certbot_timer }}
 
-# 12. Display renewal configuration.
+- name: Check Adama Certbot renewal timer enabled state
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-enabled
+      - "{{ ssl_certbot_timer }}"
+  register: ssl_renewal_timer_enabled
+  changed_when: false
+  failed_when: ssl_renewal_timer_enabled.stdout | trim != "enabled"
 
-- name: Display Certbot renewal summary
+
+# 11. Display the renewal configuration.
+
+- name: Display domain-based SSL renewal configuration
   ansible.builtin.debug:
     msg:
-      - "Environment: Production"
+      - "SSL certificate renewal timer is active."
+      - "SSL certificate renewal timer is enabled."
+      - "Certificate name: {{ ssl_certificate_name }}"
+      - "Certificate domains: {{ ssl_certificate_domains | join(', ') }}"
       - "Renewal service: {{ ssl_certbot_service }}"
       - "Renewal timer: {{ ssl_certbot_timer }}"
-      - "Schedule: {{ ssl_certbot_renewal_calendar }}"
-      - "Randomized delay: {{ ssl_certbot_renewal_random_delay }}"
-      - "Certificate configuration: {{ ssl_config_dir }}"
+      - "Renewal schedule: {{ ssl_certbot_renewal_calendar }}"
       - "Deployment hook: {{ ssl_certbot_deploy_hook }}"
-      - "APT timer handling: {{ ssl_disable_apt_certbot_timer }}"
-      - "Snap timer handling: {{ ssl_disable_snap_certbot_timer }}"
-      - "Timer enabled: {{ ssl_renewal_timer_enabled.stdout }}"
-      - "Timer active: {{ ssl_renewal_timer_active.stdout }}"

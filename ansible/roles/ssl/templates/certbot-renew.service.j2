@@ -1,24 +1,63 @@
 
+# ============================================================
+# ADAMA MUNICIPAL REVENUE
+# CERTBOT AUTOMATIC RENEWAL SERVICE
+# DOMAIN-BASED SSL
+# PRODUCTION + STAGING
+# ============================================================
+
 [Unit]
-Description=Adama Municipal Revenue - Let's Encrypt Certificate Renewal
-Documentation=https://certbot.eff.org/docs/
+Description=Adama Municipal Revenue - Domain SSL Certificate Renewal
+Documentation=https://eff-certbot.readthedocs.io/
 Wants=network-online.target
-After=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
 
 [Service]
 Type=oneshot
+
+# ------------------------------------------------------------
+# Certbot renewal
+# ------------------------------------------------------------
+
+ExecStart={{ ssl_certbot_binary }} renew \
+    --quiet \
+    --non-interactive \
+    --config-dir {{ ssl_certbot_effective_config_dir }} \
+    --work-dir {{ ssl_certbot_work_dir }} \
+    --logs-dir {{ ssl_certbot_logs_dir }} \
+    --deploy-hook {{ ssl_certbot_deploy_hook }}
+
+# ------------------------------------------------------------
+# Execution security
+# ------------------------------------------------------------
+
 User=root
 Group=root
+
 UMask=0077
 
-ExecStart={{ ssl_certbot_binary }} renew --quiet --non-interactive --config-dir={{ ssl_config_dir }} --work-dir={{ ssl_certbot_work_dir }} --logs-dir={{ ssl_certbot_logs_dir }} --deploy-hook {{ ssl_certbot_deploy_hook }}
-
+NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=full
 ProtectHome=false
 
-# Allow Certbot to access persistent certificate and ACME state.
-ReadWritePaths={{ ssl_config_dir }} {{ ssl_certbot_work_dir }} {{ ssl_certbot_logs_dir }}
+ReadWritePaths={{ ssl_certbot_effective_config_dir }}
+ReadWritePaths={{ ssl_certbot_work_dir }}
+ReadWritePaths={{ ssl_certbot_logs_dir }}
+ReadWritePaths=/var/log
+ReadWritePaths=/run
 
-# Renewal operation timeout.
-TimeoutStartSec=30min
-TimeoutStopSec=2min
+# ------------------------------------------------------------
+# Resource and execution limits
+# ------------------------------------------------------------
+
+TimeoutStartSec=15min
+
+Nice=10
+
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

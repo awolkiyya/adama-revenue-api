@@ -2,15 +2,21 @@
 ---
 # ============================================================
 # ADAMA MUNICIPAL REVENUE - API SSL ROLE DEFAULTS
-# PRODUCTION HTTPS CONFIGURATION
+# DOMAIN-BASED HTTPS CONFIGURATION
+# PRODUCTION + STAGING
 # ============================================================
+
 
 # ------------------------------------------------------------
 # 1. Certificate identity
 # ------------------------------------------------------------
 
-ssl_certificate_ip: "196.190.216.33"
-ssl_certificate_name: "{{ ssl_certificate_ip }}"
+ssl_certificate_domains:
+  - "api.revenue.adamacity.gov.et"
+  - "staging.api.revenue.adamacity.gov.et"
+
+# Must match the certificate lineage configured in Nginx.
+ssl_certificate_name: "adama-revenue-api"
 
 ssl_email: "awolabdulbaasit143@gmail.com"
 
@@ -62,9 +68,11 @@ ssl_certificate_private_key: "{{ ssl_certificate_live_dir }}/privkey.pem"
 # ------------------------------------------------------------
 
 ssl_owner: "buadmin"
+
 ssl_group: "buadmin"
 
 ssl_config_owner: "root"
+
 ssl_config_group: "root"
 
 
@@ -116,7 +124,7 @@ ssl_disable_snap_certbot_timer: true
 # 10. API Nginx gateway
 # ------------------------------------------------------------
 
-ssl_gateway_container: "laravel-nginx"
+ssl_gateway_container: "docker-nginx-1"
 
 ssl_gateway_service: "nginx"
 
