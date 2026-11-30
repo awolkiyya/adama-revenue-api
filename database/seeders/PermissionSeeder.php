@@ -9,6 +9,10 @@ use RuntimeException;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\PermissionRegistrar;
 
+
+
+// why need view all , view, is that help the system or what? 
+
 class PermissionSeeder extends Seeder
 {
     /**
@@ -1095,25 +1099,37 @@ class PermissionSeeder extends Seeder
             ],
 
 
+            
             /*
             |--------------------------------------------------------------------------
-            | Assessment
+            | Assessment Management
             |--------------------------------------------------------------------------
             */
 
+            // Module access.
             [
-                'name' => 'assessment.read',
-                'label' => 'Read Assessments',
+                'name' => 'assessment.view',
+                'label' => 'Access Assessment Management',
                 'module' => 'assessment',
-                'description' => 'Allows reading and viewing revenue assessment records.',
+                'description' => 'Allows accessing the assessment management module and its authorized screens.',
                 'is_system' => false,
             ],
 
+            // Own assessments.
             [
-                'name' => 'assessment.view',
-                'label' => 'View Assessments',
+                'name' => 'assessment.view-own',
+                'label' => 'View Own Assessments',
                 'module' => 'assessment',
-                'description' => 'Allows viewing revenue assessments.',
+                'description' => 'Allows viewing assessments created by the authenticated user.',
+                'is_system' => false,
+            ],
+
+            // Assessments within authorized scope.
+            [
+                'name' => 'assessment.view-any',
+                'label' => 'View Assessments Within Scope',
+                'module' => 'assessment',
+                'description' => 'Allows viewing assessments within the user’s authorized administrative and sector scope, enforced by authorization services.',
                 'is_system' => false,
             ],
 
@@ -1137,7 +1153,7 @@ class PermissionSeeder extends Seeder
                 'name' => 'assessment.update',
                 'label' => 'Update Assessment',
                 'module' => 'assessment',
-                'description' => 'Allows updating eligible revenue assessments.',
+                'description' => 'Allows updating eligible revenue assessments according to assessment lifecycle rules.',
                 'is_system' => false,
             ],
 
@@ -1207,25 +1223,37 @@ class PermissionSeeder extends Seeder
 
 
 
-           /*
+           
+            /*
             |--------------------------------------------------------------------------
             | Invoice Management
             |--------------------------------------------------------------------------
             */
 
+            // Access the invoice management module.
             [
                 'name' => 'invoices.view',
-                'label' => 'View Invoices',
+                'label' => 'Access Invoice Management',
                 'module' => 'invoices',
-                'description' => 'Allows accessing the invoice management module and invoice-related screens.',
+                'description' => 'Allows accessing the invoice management module and its authorized screens.',
                 'is_system' => false,
             ],
 
+            // View invoices created by the authenticated user.
             [
-                'name' => 'invoices.read',
-                'label' => 'Read Invoices',
+                'name' => 'invoices.view-own',
+                'label' => 'View Own Invoices',
                 'module' => 'invoices',
-                'description' => 'Allows retrieving and viewing invoice data, including invoice details, amounts, status, taxpayer information, and payment balance.',
+                'description' => 'Allows viewing invoices created by the authenticated user.',
+                'is_system' => false,
+            ],
+
+            // View invoices within authorized administrative and sector scope.
+            [
+                'name' => 'invoices.view-any',
+                'label' => 'View Invoices Within Scope',
+                'module' => 'invoices',
+                'description' => 'Allows viewing invoices within the user’s authorized administrative and sector scope, enforced by authorization services.',
                 'is_system' => false,
             ],
 
@@ -1268,6 +1296,7 @@ class PermissionSeeder extends Seeder
                 'description' => 'Allows viewing the history of invoice creation, issuance, cancellation, voiding, and other recorded changes.',
                 'is_system' => false,
             ],
+
 
             /*
             |--------------------------------------------------------------------------
@@ -1331,25 +1360,37 @@ class PermissionSeeder extends Seeder
                 'is_system' => false,
             ],
 
+            
             /*
             |--------------------------------------------------------------------------
             | Payments Management
             |--------------------------------------------------------------------------
             */
 
+            // Access the payment management module.
             [
                 'name' => 'payments.view',
-                'label' => 'View Payments',
+                'label' => 'Access Payment Management',
                 'module' => 'payments',
-                'description' => 'Allows accessing the payment collection and payment management module and related screens.',
+                'description' => 'Allows accessing the payment management module and its authorized screens.',
                 'is_system' => false,
             ],
 
+            // View only payments processed by the authenticated user.
             [
-                'name' => 'payments.read',
-                'label' => 'Read Payments',
+                'name' => 'payments.view-own',
+                'label' => 'View Own Payments',
                 'module' => 'payments',
-                'description' => 'Allows retrieving and viewing payment records, payment amounts, payment methods, transaction references, and payment status.',
+                'description' => 'Allows viewing payment records personally processed by the authenticated user.',
+                'is_system' => false,
+            ],
+
+            // View payments within the user's authorized administrative and sector scope.
+            [
+                'name' => 'payments.view-any',
+                'label' => 'View Payments Within Scope',
+                'module' => 'payments',
+                'description' => 'Allows viewing payment records within the user’s authorized administrative and sector scope, enforced by authorization services.',
                 'is_system' => false,
             ],
 
@@ -1392,6 +1433,7 @@ class PermissionSeeder extends Seeder
                 'description' => 'Allows viewing audit logs and system activity history.',
                 'is_system' => true,
             ],
+
 
 
             /*

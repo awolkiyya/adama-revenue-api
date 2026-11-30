@@ -1,20 +1,20 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Modules\Payment\Controllers;
 
 use App\Http\Controllers\Controller;
 use App\Models\Payment;
-use App\Models\User;
 use App\Modules\Payment\Resources\PaymentResource;
+use App\Modules\Payment\Services\PaymentAccessService;
 use App\Modules\Payment\Services\PaymentReceiptPdfService;
 use App\Modules\Payment\Services\PaymentReceiptService;
 use App\Services\ApiResponse;
-use App\Services\Authorization\AdministrativeScopeService;
-use App\Services\Authorization\SectorAccessService;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Throwable;
@@ -24,100 +24,22 @@ class PaymentManagementController extends Controller
     public function __construct(
         protected PaymentReceiptService $receiptService,
         protected PaymentReceiptPdfService $receiptPdfService,
-        protected AdministrativeScopeService $administrativeScopeService,
-        protected SectorAccessService $sectorAccessService,
+        protected PaymentAccessService $paymentAccessService,
     ) {
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Authorized Payment Query
-    |--------------------------------------------------------------------------
-    |
-    | Payment access is determined through:
-    |
-    | Payment
-    |   -> Invoice
-    |       -> Administrative Unit
-    |       -> Assessment (nullable)
-    |           -> Assessment Services
-    |               -> Sector Access Rules
-    |
-    | Rules:
-    |
-    | 1. The invoice must be within the user's administrative scope.
-    | 2. Assessment invoices must pass sector authorization.
-    | 3. Direct-collection invoices have no assessment and therefore
-    |    require administrative authorization only.
-    | 4. Global users bypass administrative and sector restrictions
-    |    through the authorization services.
-    | 5. Payments without an invoice are excluded.
-    |
-    */
-
-    protected function authorizedPaymentQuery(User $user): Builder
-    {
-        return Payment::query()
-            ->whereHas('invoice', function (Builder $invoiceQuery) use ($user) {
-
-                /*
-                |--------------------------------------------------------------------------
-                | Administrative Unit Scope
-                |--------------------------------------------------------------------------
-                |
-                | This scope includes the user's permitted administrative
-                | units and their accessible descendants.
-                |
-                | The invoice's administrative_unit_id is authoritative.
-                |
-                */
-
-                $this->administrativeScopeService
-                    ->applyAdministrativeScope(
-                        $invoiceQuery,
-                        $user,
-                        'invoices.administrative_unit_id'
-                    );
-
-                /*
-                |--------------------------------------------------------------------------
-                | Sector Scope
-                |--------------------------------------------------------------------------
-                |
-                | Direct-collection invoices have assessment_id = null.
-                | They remain accessible when their administrative unit
-                | is within the user's scope.
-                |
-                | Assessment invoices must pass the strict assessment
-                | scope, requiring access to all associated services.
-                |
-                */
-
-                if (! $this->sectorAccessService->isGlobalUser($user)) {
-                    $invoiceQuery->where(function (Builder $query) use ($user) {
-
-                        $query
-                            ->whereNull('invoices.assessment_id')
-                            ->orWhereHas(
-                                'assessment',
-                                function (Builder $assessmentQuery) use ($user) {
-                                    $this->sectorAccessService
-                                        ->scopeAssessmentsForUser(
-                                            $assessmentQuery,
-                                            $user,
-                                            requireAllServices: true
-                                        );
-                                }
-                            );
-                    });
-                }
-            });
     }
 
     /*
     |--------------------------------------------------------------------------
     | List Payments
     |--------------------------------------------------------------------------
+    |
+    | Authorization:
+    |
+    | 1. PaymentPolicy checks module and visibility permissions.
+    | 2. PaymentAccessService applies record-level visibility.
+    | 3. AdministrativeScopeService enforces administrative hierarchy.
+    | 4. SectorAccessService enforces sector and assessment restrictions.
+    |
     */
 
     public function index(Request $request): JsonResponse
@@ -162,23 +84,28 @@ class PaymentManagementController extends Controller
 
             /*
             |--------------------------------------------------------------------------
-            | Authorization
+            | Policy Authorization
             |--------------------------------------------------------------------------
             |
-            | Keep the application's payment listing permission/policy
-            | enforcement here as a separate permission check.
+            | Requires:
+            |
+            | - payments.view
+            | - payments.view-own OR payments.view-any
             |
             */
 
-            // $this->authorize('viewAny', Payment::class);
+            $this->authorize('viewAny', Payment::class);
 
             /*
             |--------------------------------------------------------------------------
-            | Build Authorized Query
+            | Build Authorized Payment Query
             |--------------------------------------------------------------------------
+            |
+            | Only records accessible to this user are returned.
+            |
             */
 
-            $query = $this->authorizedPaymentQuery($user);
+            $query = $this->paymentAccessService->queryFor($user);
 
             /*
             |--------------------------------------------------------------------------
@@ -561,6 +488,8 @@ class PaymentManagementController extends Controller
                     'version' => 'v1',
                 ],
             ]);
+        } catch (AuthorizationException $exception) {
+            throw $exception;
         } catch (Throwable $exception) {
             Log::error(
                 'Payment management listing failed.',
@@ -608,6 +537,12 @@ class PaymentManagementController extends Controller
         );
 
         try {
+            /*
+            |--------------------------------------------------------------------------
+            | Authentication
+            |--------------------------------------------------------------------------
+            */
+
             $user = $request->user();
 
             if (! $user) {
@@ -630,9 +565,14 @@ class PaymentManagementController extends Controller
             |--------------------------------------------------------------------------
             | Retrieve Payment Within Authorized Scope
             |--------------------------------------------------------------------------
+            |
+            | Querying through PaymentAccessService ensures that
+            | inaccessible payment records are not exposed.
+            |
             */
 
-            $paymentModel = $this->authorizedPaymentQuery($user)
+            $paymentModel = $this->paymentAccessService
+                ->queryFor($user)
                 ->with([
                     'invoice.items.service.revenueCode',
                     'invoice.items.assessmentService.assessment',
@@ -674,15 +614,20 @@ class PaymentManagementController extends Controller
 
             /*
             |--------------------------------------------------------------------------
-            | Permission Authorization
+            | Policy Authorization
             |--------------------------------------------------------------------------
             |
-            | Scope authorization and permission authorization are
-            | separate concerns. Keep the policy check when configured.
+            | Requires payments.view and verifies record-level access.
             |
             */
 
-            // $this->authorize('view', $paymentModel);
+            $this->authorize('view', $paymentModel);
+
+            /*
+            |--------------------------------------------------------------------------
+            | Success Logging
+            |--------------------------------------------------------------------------
+            */
 
             Log::info(
                 'Payment management detail retrieved successfully.',
@@ -699,10 +644,18 @@ class PaymentManagementController extends Controller
                 ]
             );
 
+            /*
+            |--------------------------------------------------------------------------
+            | Response
+            |--------------------------------------------------------------------------
+            */
+
             return ApiResponse::success(
                 new PaymentResource($paymentModel),
                 'Payment retrieved successfully.'
             );
+        } catch (AuthorizationException $exception) {
+            throw $exception;
         } catch (Throwable $exception) {
             Log::error(
                 'Payment management detail retrieval failed.',
@@ -724,6 +677,7 @@ class PaymentManagementController extends Controller
             );
         }
     }
+
 
     /*
     |--------------------------------------------------------------------------
