@@ -12,7 +12,7 @@ use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\User;
 use App\Modules\Payment\Notifications\PaymentNotificationService;
-use App\Services\Authorization\PaymentAccessService;
+use App\Modules\Payment\Services\PaymentAccessService;
 use App\Services\DocumentSequenceService;
 use App\Services\Storage\StorageService;
 use Illuminate\Auth\Access\AuthorizationException;
