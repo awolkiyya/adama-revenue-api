@@ -1433,6 +1433,22 @@ class PermissionSeeder extends Seeder
                 'description' => 'Allows viewing audit logs and system activity history.',
                 'is_system' => true,
             ],
+            
+            [
+                'name' => 'payments.verify',
+                'label' => 'Verify Bank Transfer Payments',
+                'module' => 'payments',
+                'description' => 'Allows verifying pending bank-transfer payments and completing them after confirming the bank transaction.',
+                'is_system' => false,
+            ],
+            
+            [
+                'name' => 'payments.reject',
+                'label' => 'Reject Bank Transfer Payments',
+                'module' => 'payments',
+                'description' => 'Allows rejecting pending bank-transfer payments with a mandatory rejection reason.',
+                'is_system' => false,
+            ],
 
 
 

@@ -6,12 +6,13 @@ namespace App\Modules\Payment\Services;
 
 use App\Enums\PaymentMethod;
 use App\Enums\PaymentStatus;
+use App\Jobs\SendPaymentNotificationJob;
 use App\Models\BankTransferDetail;
 use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\User;
-use App\Jobs\SendPaymentNotificationJob;
 use App\Modules\Payment\Notifications\PaymentNotificationService;
+use App\Services\Authorization\PaymentAccessService;
 use App\Services\DocumentSequenceService;
 use App\Services\Storage\StorageService;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -19,6 +20,7 @@ use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -26,72 +28,38 @@ use RuntimeException;
 
 class BankTransferService
 {
-    /**
-     * Monetary precision used throughout the payment domain.
-     */
     protected const MONEY_SCALE = 4;
 
-    /**
-     * Invoice statuses that may receive payments.
-     */
     protected const PAYABLE_INVOICE_STATUSES = [
         'ISSUED',
         'PARTIALLY_PAID',
         'OVERDUE',
     ];
 
-    /**
-     * Bank-transfer-specific verification states.
-     *
-     * These are intentionally separate from PaymentStatus.
-     */
     protected const VERIFICATION_PENDING = 'PENDING';
 
     protected const VERIFICATION_VERIFIED = 'VERIFIED';
 
     protected const VERIFICATION_REJECTED = 'REJECTED';
 
-    /**
-     * File collection for bank-transfer evidence.
-     */
     protected const EVIDENCE_COLLECTION = 'BANK_TRANSFER_EVIDENCE';
 
-    /**
-     * Bank-transfer evidence is financially sensitive.
-     */
     protected const EVIDENCE_VISIBILITY = 'private';
 
-    /**
-     * Physical storage folder for bank-transfer evidence.
-     */
     protected const EVIDENCE_FOLDER = 'payment/bank-transfers/evidence';
 
     public function __construct(
         protected DocumentSequenceService $documentSequenceService,
         protected PaymentReceiptService $receiptService,
         protected StorageService $storageService,
+        protected PaymentAccessService $paymentAccessService,
     ) {
     }
 
     /**
      * Record a new bank-transfer payment.
      *
-     * Lifecycle:
-     *
-     * Invoice
-     *     ↓
-     * Payment::PENDING
-     *     ↓
-     * BankTransferDetail::PENDING
-     *     ↓
-     * Optional File evidence
-     *     ↓
-     * BANK_TRANSFER_SUBMITTED SMS job
-     *
-     * The invoice financial state is NOT changed here.
-     *
-     * The payment becomes financially successful only after
-     * verify() changes its status to COMPLETED.
+     * The invoice financial state is not changed until verification.
      */
     public function record(
         User $user,
@@ -104,9 +72,7 @@ class BankTransferService
             $requestId
         ): Payment {
             /*
-             * =========================================================
-             * 1. LOCK AND LOAD INVOICE
-             * =========================================================
+             * 1. Lock and load invoice.
              */
             $invoice = Invoice::query()
                 ->with('citizen')
@@ -123,21 +89,12 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 2. VALIDATE INVOICE
-             * =========================================================
+             * 2. Validate invoice.
              */
             $this->validateInvoiceForPayment($invoice);
 
             /*
-             * =========================================================
-             * 3. PREVENT MULTIPLE PENDING BANK TRANSFERS
-             * =========================================================
-             *
-             * Multiple completed payments are allowed.
-             *
-             * However, only one unverified bank-transfer submission
-             * may exist for the same invoice at a time.
+             * 3. Prevent multiple pending bank transfers.
              */
             $pendingPayment = Payment::query()
                 ->where('invoice_id', $invoice->id)
@@ -161,18 +118,14 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 4. NORMALIZE PAYMENT AMOUNT
-             * =========================================================
+             * 4. Normalize payment amount.
              */
             $amount = $this->normalizeAmount(
                 $data['amount'] ?? null
             );
 
             /*
-             * =========================================================
-             * 5. CALCULATE CURRENT OUTSTANDING BALANCE
-             * =========================================================
+             * 5. Calculate outstanding balance.
              */
             $outstanding = $this->calculateOutstandingAmount(
                 $invoice
@@ -193,11 +146,6 @@ class BankTransferService
                         'payment_amount' => $amount,
                         'outstanding_amount' => $outstanding,
                         'money_scale' => self::MONEY_SCALE,
-                        'comparison' => bccomp(
-                            $amount,
-                            $outstanding,
-                            self::MONEY_SCALE
-                        ),
                         'user_id' => $user->id,
                     ]
                 );
@@ -210,14 +158,10 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 6. VALIDATE MUNICIPAL BANK ACCOUNT
-             * =========================================================
+             * 6. Validate municipal bank account.
              */
             $bankAccountId = trim(
-                (string) (
-                    $data['bank_account_id'] ?? ''
-                )
+                (string) ($data['bank_account_id'] ?? '')
             );
 
             if ($bankAccountId === '') {
@@ -240,12 +184,6 @@ class BankTransferService
                 ]);
             }
 
-            /*
-             * DB::table()->first() returns stdClass.
-             *
-             * isset() safely handles installations where the
-             * is_active column exists.
-             */
             if (
                 isset($bankAccount->is_active)
                 && !$bankAccount->is_active
@@ -258,14 +196,10 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 7. VALIDATE BANK TRANSFER REFERENCE
-             * =========================================================
+             * 7. Validate bank transfer reference.
              */
             $transferReference = trim(
-                (string) (
-                    $data['transfer_reference'] ?? ''
-                )
+                (string) ($data['transfer_reference'] ?? '')
             );
 
             if ($transferReference === '') {
@@ -282,139 +216,62 @@ class BankTransferService
             );
 
             /*
-             * =========================================================
-             * 8. GENERATE PAYMENT NUMBER
-             * =========================================================
+             * 8. Generate payment number and transaction reference.
              */
             $paymentNumber = $this->documentSequenceService->generate(
                 sequenceType: 'payment',
             );
 
-            /*
-             * =========================================================
-             * 9. GENERATE MUNICIPAL TRANSACTION REFERENCE
-             * =========================================================
-             *
-             * This is different from the bank's transfer reference.
-             */
             $transactionReference =
                 $this->generateTransactionReference();
 
             /*
-             * =========================================================
-             * 10. CREATE COMMON PAYMENT
-             * =========================================================
+             * 9. Create payment.
              */
             $payment = new Payment();
 
-            $payment->payment_number =
-                $paymentNumber;
+            $payment->payment_number = $paymentNumber;
+            $payment->invoice_id = $invoice->id;
+            $payment->citizen_id = $invoice->citizen_id;
+            $payment->payment_method = PaymentMethod::BANK_TRANSFER;
+            $payment->payment_source = 'OFFICE_RECORDED';
+            $payment->status = PaymentStatus::PENDING;
+            $payment->transaction_reference = $transactionReference;
+            $payment->amount = $amount;
+            $payment->currency = $invoice->currency ?? 'ETB';
+            $payment->processed_by = $user->id;
 
-            $payment->invoice_id =
-                $invoice->id;
-
-            /*
-             * Never trust citizen_id from the frontend.
-             */
-            $payment->citizen_id =
-                $invoice->citizen_id;
-
-            /*
-             * Controlled by this service.
-             */
-            $payment->payment_method =
-                PaymentMethod::BANK_TRANSFER;
-
-            /*
-             * Manually recorded by municipal staff.
-             */
-            $payment->payment_source =
-                'OFFICE_RECORDED';
-
-            /*
-             * Awaiting verification.
-             */
-            $payment->status =
-                PaymentStatus::PENDING;
-
-            $payment->transaction_reference =
-                $transactionReference;
-
-            $payment->amount =
-                $amount;
-
-            $payment->currency =
-                $invoice->currency ?? 'ETB';
-
-            /*
-             * Officer who recorded the submission.
-             */
-            $payment->processed_by =
-                $user->id;
-
-            /*
-             * Prefer explicitly supplied payer information.
-             * Otherwise use the invoice citizen.
-             */
             $payment->payer_name =
-                $data['payer_name']
-                ?? $invoice->citizen?->name;
+                $data['payer_name'] ?? $invoice->citizen?->name;
 
             $payment->payer_phone =
-                $data['payer_phone']
-                ?? $invoice->citizen?->phone;
+                $data['payer_phone'] ?? $invoice->citizen?->phone;
 
-            $payment->failure_reason =
-                null;
-
-            $payment->metadata =
-                $data['metadata'] ?? null;
+            $payment->failure_reason = null;
+            $payment->metadata = $data['metadata'] ?? null;
 
             $payment->save();
 
             /*
-             * =========================================================
-             * 11. CREATE BANK TRANSFER DETAIL
-             * =========================================================
+             * 10. Create bank-transfer details.
              */
             $bankDetails = new BankTransferDetail();
 
-            $bankDetails->payment_id =
-                $payment->id;
-
-            $bankDetails->bank_account_id =
-                $bankAccountId;
-
-            $bankDetails->transfer_reference =
-                $transferReference;
-
-            $bankDetails->transfer_date =
-                $data['transfer_date'] ?? null;
-
-            $bankDetails->sender_name =
-                $data['sender_name'] ?? null;
-
-            $bankDetails->sender_account =
-                $data['sender_account'] ?? null;
-
-            $bankDetails->verification_status =
-                self::VERIFICATION_PENDING;
-
-            $bankDetails->verified_by =
-                null;
-
-            $bankDetails->verified_at =
-                null;
-
-            $bankDetails->notes =
-                $data['notes'] ?? null;
+            $bankDetails->payment_id = $payment->id;
+            $bankDetails->bank_account_id = $bankAccountId;
+            $bankDetails->transfer_reference = $transferReference;
+            $bankDetails->transfer_date = $data['transfer_date'] ?? null;
+            $bankDetails->sender_name = $data['sender_name'] ?? null;
+            $bankDetails->sender_account = $data['sender_account'] ?? null;
+            $bankDetails->verification_status = self::VERIFICATION_PENDING;
+            $bankDetails->verified_by = null;
+            $bankDetails->verified_at = null;
+            $bankDetails->notes = $data['notes'] ?? null;
 
             $bankDetails->save();
 
             /*
-             * =========================================================
-             * 12. STORE OPTIONAL BANK TRANSFER EVIDENCE
-             * =========================================================
+             * 11. Store optional evidence.
              */
             $hasEvidence =
                 isset($data['evidence'])
@@ -429,16 +286,7 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 13. DISPATCH SUBMISSION NOTIFICATION
-             * =========================================================
-             *
-             * Important:
-             *
-             * The job is configured with afterCommit().
-             *
-             * Therefore the SMS will NOT be sent if the database
-             * transaction rolls back.
+             * 12. Dispatch submission notification after commit.
              */
             $this->dispatchNotification(
                 payment: $payment,
@@ -447,68 +295,31 @@ class BankTransferService
             );
 
             /*
-             * =========================================================
-             * 14. AUDIT LOG
-             * =========================================================
+             * 13. Audit log.
              */
             Log::info(
                 'Bank transfer payment recorded.',
                 [
-                    'request_id' =>
-                        $requestId,
-
-                    'payment_id' =>
-                        $payment->id,
-
-                    'payment_number' =>
-                        $payment->payment_number,
-
-                    'transaction_reference' =>
-                        $payment->transaction_reference,
-
-                    'transfer_reference' =>
-                        $transferReference,
-
-                    'invoice_id' =>
-                        $invoice->id,
-
-                    'amount' =>
-                        $payment->amount,
-
-                    'currency' =>
-                        $payment->currency,
-
-                    'payment_method' =>
-                        PaymentMethod::BANK_TRANSFER->value,
-
-                    'payment_source' =>
-                        $payment->payment_source,
-
-                    'status' =>
-                        PaymentStatus::PENDING->value,
-
-                    'verification_status' =>
-                        self::VERIFICATION_PENDING,
-
-                    'bank_account_id' =>
-                        $bankAccountId,
-
-                    'processed_by' =>
-                        $user->id,
-
-                    'has_evidence' =>
-                        $hasEvidence,
-
+                    'request_id' => $requestId,
+                    'payment_id' => $payment->id,
+                    'payment_number' => $payment->payment_number,
+                    'transaction_reference' => $payment->transaction_reference,
+                    'transfer_reference' => $transferReference,
+                    'invoice_id' => $invoice->id,
+                    'amount' => $payment->amount,
+                    'currency' => $payment->currency,
+                    'payment_method' => PaymentMethod::BANK_TRANSFER->value,
+                    'payment_source' => $payment->payment_source,
+                    'status' => PaymentStatus::PENDING->value,
+                    'verification_status' => self::VERIFICATION_PENDING,
+                    'bank_account_id' => $bankAccountId,
+                    'processed_by' => $user->id,
+                    'has_evidence' => $hasEvidence,
                     'notification_type' =>
                         PaymentNotificationService::BANK_TRANSFER_SUBMITTED,
                 ]
             );
 
-            /*
-             * =========================================================
-             * 15. RETURN FULLY LOADED PAYMENT
-             * =========================================================
-             */
             return $payment->fresh([
                 'invoice',
                 'citizen',
@@ -524,16 +335,8 @@ class BankTransferService
     /**
      * Verify a pending bank-transfer payment.
      *
-     * PENDING → COMPLETED
-     * PENDING → VERIFIED
-     *
-     * Only after verification:
-     *
-     * - receipt is created
-     * - invoice paid_amount is recalculated
-     * - invoice balance_due is recalculated
-     * - invoice status is updated
-     * - successful-payment SMS is queued
+     * PENDING -> COMPLETED
+     * PENDING -> VERIFIED
      */
     public function verify(
         string $paymentId,
@@ -548,9 +351,7 @@ class BankTransferService
             $requestId
         ): Payment {
             /*
-             * =========================================================
-             * 1. FIND PAYMENT REFERENCE
-             * =========================================================
+             * 1. Find payment reference.
              */
             $paymentReference = Payment::query()
                 ->whereKey($paymentId)
@@ -558,20 +359,13 @@ class BankTransferService
 
             if (!$paymentReference) {
                 throw (new ModelNotFoundException())
-                    ->setModel(
-                        Payment::class,
-                        [$paymentId]
-                    );
+                    ->setModel(Payment::class, [$paymentId]);
             }
 
-            $this->validateBankTransferPayment(
-                $paymentReference
-            );
+            $this->validateBankTransferPayment($paymentReference);
 
             /*
-             * =========================================================
-             * 2. LOCK INVOICE FIRST
-             * =========================================================
+             * 2. Lock invoice first.
              */
             $invoice = Invoice::query()
                 ->with('citizen')
@@ -588,9 +382,7 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 3. LOCK PAYMENT SECOND
-             * =========================================================
+             * 3. Lock payment second.
              */
             $payment = Payment::query()
                 ->with([
@@ -603,20 +395,22 @@ class BankTransferService
 
             if (!$payment) {
                 throw (new ModelNotFoundException())
-                    ->setModel(
-                        Payment::class,
-                        [$paymentId]
-                    );
+                    ->setModel(Payment::class, [$paymentId]);
             }
 
-            $this->validateBankTransferPayment(
-                $payment
-            );
+            $this->validateBankTransferPayment($payment);
 
             /*
-             * =========================================================
-             * 4. IDEMPOTENT COMPLETION
-             * =========================================================
+             * 4. Authorize before checking payment state or returning
+             * an already-completed payment.
+             *
+             * This prevents unauthorized users from using the
+             * idempotent return to retrieve payment details.
+             */
+            Gate::authorize('verify', $payment);
+
+            /*
+             * 5. Idempotent completion.
              */
             if ($this->isCompleted($payment)) {
                 return $payment->fresh([
@@ -631,9 +425,7 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 5. ONLY PENDING PAYMENTS CAN BE VERIFIED
-             * =========================================================
+             * 6. Only pending payments can be verified.
              */
             if (!$this->isPending($payment)) {
                 throw ValidationException::withMessages([
@@ -644,21 +436,9 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 6. AUTHORIZE VERIFICATION
-             * =========================================================
+             * 7. Get bank-transfer details.
              */
-            $this->authorizeVerification(
-                $user
-            );
-
-            /*
-             * =========================================================
-             * 7. GET BANK TRANSFER DETAILS
-             * =========================================================
-             */
-            $bankDetails =
-                $payment->bankTransferDetails;
+            $bankDetails = $payment->bankTransferDetails;
 
             if (!$bankDetails) {
                 throw ValidationException::withMessages([
@@ -669,9 +449,7 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 8. ONLY PENDING DETAILS CAN BE VERIFIED
-             * =========================================================
+             * 8. Validate bank-transfer verification state.
              */
             if (
                 $this->verificationStatus($bankDetails)
@@ -685,28 +463,20 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 9. REVALIDATE INVOICE
-             * =========================================================
+             * 9. Revalidate invoice.
              */
-            $this->validateInvoiceForPayment(
-                $invoice
-            );
+            $this->validateInvoiceForPayment($invoice);
 
             /*
-             * =========================================================
-             * 10. RECHECK OUTSTANDING BALANCE
-             * =========================================================
+             * 10. Recheck outstanding balance.
              */
-            $paymentAmount =
-                $this->normalizeAmount(
-                    $payment->amount
-                );
+            $paymentAmount = $this->normalizeAmount(
+                $payment->amount
+            );
 
-            $outstanding =
-                $this->calculateOutstandingAmount(
-                    $invoice
-                );
+            $outstanding = $this->calculateOutstandingAmount(
+                $invoice
+            );
 
             if (
                 bccomp(
@@ -718,36 +488,14 @@ class BankTransferService
                 Log::warning(
                     'Bank transfer overpayment rejected during verification.',
                     [
-                        'request_id' =>
-                            $requestId,
-
-                        'payment_id' =>
-                            $payment->id,
-
-                        'payment_number' =>
-                            $payment->payment_number,
-
-                        'invoice_id' =>
-                            $invoice->id,
-
-                        'payment_amount' =>
-                            $paymentAmount,
-
-                        'outstanding_amount' =>
-                            $outstanding,
-
-                        'money_scale' =>
-                            self::MONEY_SCALE,
-
-                        'comparison' =>
-                            bccomp(
-                                $paymentAmount,
-                                $outstanding,
-                                self::MONEY_SCALE
-                            ),
-
-                        'verified_by' =>
-                            $user->id,
+                        'request_id' => $requestId,
+                        'payment_id' => $payment->id,
+                        'payment_number' => $payment->payment_number,
+                        'invoice_id' => $invoice->id,
+                        'payment_amount' => $paymentAmount,
+                        'outstanding_amount' => $outstanding,
+                        'money_scale' => self::MONEY_SCALE,
+                        'verified_by' => $user->id,
                     ]
                 );
 
@@ -759,68 +507,43 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 11. MARK BANK TRANSFER AS VERIFIED
-             * =========================================================
+             * 11. Mark bank transfer as verified.
              */
             $bankDetails->verification_status =
                 self::VERIFICATION_VERIFIED;
 
-            $bankDetails->verified_by =
-                $user->id;
-
-            $bankDetails->verified_at =
-                now();
+            $bankDetails->verified_by = $user->id;
+            $bankDetails->verified_at = now();
 
             if (
                 $verificationNotes !== null
                 && trim($verificationNotes) !== ''
             ) {
-                $existingNotes =
-                    trim(
-                        (string) (
-                            $bankDetails->notes ?? ''
-                        )
-                    );
+                $existingNotes = trim(
+                    (string) ($bankDetails->notes ?? '')
+                );
 
-                $verificationNote =
-                    trim($verificationNotes);
+                $verificationNote = trim($verificationNotes);
 
-                $bankDetails->notes =
-                    $existingNotes !== ''
-                        ? $existingNotes
-                            . PHP_EOL
-                            . 'Verification: '
-                            . $verificationNote
-                        : 'Verification: '
-                            . $verificationNote;
+                $bankDetails->notes = $existingNotes !== ''
+                    ? $existingNotes . PHP_EOL . 'Verification: ' . $verificationNote
+                    : 'Verification: ' . $verificationNote;
             }
 
             $bankDetails->save();
 
             /*
-             * =========================================================
-             * 12. COMPLETE PAYMENT
-             * =========================================================
+             * 12. Complete payment.
              */
-            $payment->status =
-                PaymentStatus::COMPLETED;
-
-            $payment->verified_by =
-                $user->id;
-
-            $payment->verified_at =
-                now();
-
-            $payment->failure_reason =
-                null;
+            $payment->status = PaymentStatus::COMPLETED;
+            $payment->verified_by = $user->id;
+            $payment->verified_at = now();
+            $payment->failure_reason = null;
 
             $payment->save();
 
             /*
-             * =========================================================
-             * 13. CREATE OFFICIAL RECEIPT
-             * =========================================================
+             * 13. Create official receipt.
              */
             $receipt = $this->receiptService->create(
                 payment: $payment,
@@ -828,39 +551,19 @@ class BankTransferService
             );
 
             /*
-             * =========================================================
-             * 14. APPLY COMPLETED PAYMENT TO INVOICE
-             * =========================================================
+             * 14. Apply completed payment to invoice.
              */
-            $this->applyPaymentToInvoice(
-                invoice: $invoice,
+            $this->applyPaymentToInvoice($invoice);
+
+            /*
+             * 15. Determine successful-payment notification.
+             */
+            $notificationType = $this->notificationTypeAfterPayment(
+                $invoice
             );
 
             /*
-             * =========================================================
-             * 15. DETERMINE SUCCESSFUL-PAYMENT NOTIFICATION
-             * =========================================================
-             *
-             * We deliberately send ONE successful-payment SMS.
-             *
-             * Balance > 0:
-             *     PAYMENT_PARTIALLY_PAID
-             *
-             * Balance = 0:
-             *     PAYMENT_FULLY_PAID
-             *
-             * We do NOT also send PAYMENT_RECEIVED because that
-             * would create two SMS messages for one payment.
-             */
-            $notificationType =
-                $this->notificationTypeAfterPayment(
-                    $invoice
-                );
-
-            /*
-             * =========================================================
-             * 16. DISPATCH SUCCESSFUL-PAYMENT NOTIFICATION
-             * =========================================================
+             * 16. Dispatch successful-payment notification.
              */
             $this->dispatchNotification(
                 payment: $payment,
@@ -868,81 +571,35 @@ class BankTransferService
             );
 
             /*
-             * =========================================================
-             * 17. AUDIT LOG
-             * =========================================================
+             * 17. Audit log.
              */
             Log::info(
                 'Bank transfer payment verified and completed.',
                 [
-                    'request_id' =>
-                        $requestId,
-
-                    'payment_id' =>
-                        $payment->id,
-
-                    'payment_number' =>
-                        $payment->payment_number,
-
-                    'transaction_reference' =>
-                        $payment->transaction_reference,
-
-                    'transfer_reference' =>
-                        $bankDetails->transfer_reference,
-
-                    'receipt_id' =>
-                        $receipt->id,
-
-                    'receipt_number' =>
-                        $receipt->receipt_number,
-
-                    'invoice_id' =>
-                        $invoice->id,
-
-                    'amount' =>
-                        $paymentAmount,
-
-                    'currency' =>
-                        $payment->currency,
-
-                    'payment_method' =>
-                        PaymentMethod::BANK_TRANSFER->value,
-
-                    'payment_source' =>
-                        $payment->payment_source,
-
-                    'status' =>
-                        PaymentStatus::COMPLETED->value,
-
-                    'verification_status' =>
-                        self::VERIFICATION_VERIFIED,
-
-                    'processed_by' =>
-                        $payment->processed_by,
-
-                    'verified_by' =>
-                        $user->id,
-
-                    'invoice_paid_amount' =>
-                        $invoice->paid_amount,
-
-                    'invoice_balance_due' =>
-                        $invoice->balance_due,
-
+                    'request_id' => $requestId,
+                    'payment_id' => $payment->id,
+                    'payment_number' => $payment->payment_number,
+                    'transaction_reference' => $payment->transaction_reference,
+                    'transfer_reference' => $bankDetails->transfer_reference,
+                    'receipt_id' => $receipt->id,
+                    'receipt_number' => $receipt->receipt_number,
+                    'invoice_id' => $invoice->id,
+                    'amount' => $paymentAmount,
+                    'currency' => $payment->currency,
+                    'payment_method' => PaymentMethod::BANK_TRANSFER->value,
+                    'payment_source' => $payment->payment_source,
+                    'status' => PaymentStatus::COMPLETED->value,
+                    'verification_status' => self::VERIFICATION_VERIFIED,
+                    'processed_by' => $payment->processed_by,
+                    'verified_by' => $user->id,
+                    'invoice_paid_amount' => $invoice->paid_amount,
+                    'invoice_balance_due' => $invoice->balance_due,
                     'invoice_status' =>
-                        $invoice->status?->value
-                        ?? $invoice->status,
-
-                    'notification_type' =>
-                        $notificationType,
+                        $invoice->status?->value ?? $invoice->status,
+                    'notification_type' => $notificationType,
                 ]
             );
 
-            /*
-             * =========================================================
-             * 18. RETURN FULLY LOADED PAYMENT
-             * =========================================================
-             */
             return $payment->fresh([
                 'invoice',
                 'citizen',
@@ -958,11 +615,8 @@ class BankTransferService
     /**
      * Reject a pending bank-transfer payment.
      *
-     * PENDING → FAILED
-     * PENDING → REJECTED
-     *
-     * Rejection does not affect invoice financial values because
-     * FAILED payments are not included in the completed-payment sum.
+     * PENDING -> FAILED
+     * PENDING -> REJECTED
      */
     public function reject(
         string $paymentId,
@@ -977,9 +631,7 @@ class BankTransferService
             $requestId
         ): Payment {
             /*
-             * =========================================================
-             * 1. FIND PAYMENT REFERENCE
-             * =========================================================
+             * 1. Find payment reference.
              */
             $paymentReference = Payment::query()
                 ->whereKey($paymentId)
@@ -987,20 +639,13 @@ class BankTransferService
 
             if (!$paymentReference) {
                 throw (new ModelNotFoundException())
-                    ->setModel(
-                        Payment::class,
-                        [$paymentId]
-                    );
+                    ->setModel(Payment::class, [$paymentId]);
             }
 
-            $this->validateBankTransferPayment(
-                $paymentReference
-            );
+            $this->validateBankTransferPayment($paymentReference);
 
             /*
-             * =========================================================
-             * 2. LOCK INVOICE FIRST
-             * =========================================================
+             * 2. Lock invoice first.
              */
             $invoice = Invoice::query()
                 ->whereKey($paymentReference->invoice_id)
@@ -1016,9 +661,7 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 3. LOCK PAYMENT SECOND
-             * =========================================================
+             * 3. Lock payment second.
              */
             $payment = Payment::query()
                 ->with([
@@ -1031,20 +674,18 @@ class BankTransferService
 
             if (!$payment) {
                 throw (new ModelNotFoundException())
-                    ->setModel(
-                        Payment::class,
-                        [$paymentId]
-                    );
+                    ->setModel(Payment::class, [$paymentId]);
             }
 
-            $this->validateBankTransferPayment(
-                $payment
-            );
+            $this->validateBankTransferPayment($payment);
 
             /*
-             * =========================================================
-             * 4. COMPLETED PAYMENTS CANNOT BE REJECTED
-             * =========================================================
+             * 4. Authorize before checking payment state.
+             */
+            Gate::authorize('reject', $payment);
+
+            /*
+             * 5. Completed payments cannot be rejected.
              */
             if ($this->isCompleted($payment)) {
                 throw ValidationException::withMessages([
@@ -1055,9 +696,7 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 5. ONLY PENDING PAYMENTS CAN BE REJECTED
-             * =========================================================
+             * 6. Only pending payments can be rejected.
              */
             if (!$this->isPending($payment)) {
                 throw ValidationException::withMessages([
@@ -1068,18 +707,7 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 6. AUTHORIZE REJECTION
-             * =========================================================
-             */
-            $this->authorizeVerification(
-                $user
-            );
-
-            /*
-             * =========================================================
-             * 7. VALIDATE REJECTION REASON
-             * =========================================================
+             * 7. Validate rejection reason.
              */
             $reason = trim($reason);
 
@@ -1092,12 +720,9 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 8. GET BANK TRANSFER DETAILS
-             * =========================================================
+             * 8. Get bank-transfer details.
              */
-            $bankDetails =
-                $payment->bankTransferDetails;
+            $bankDetails = $payment->bankTransferDetails;
 
             if (!$bankDetails) {
                 throw ValidationException::withMessages([
@@ -1119,54 +744,37 @@ class BankTransferService
             }
 
             /*
-             * =========================================================
-             * 9. RECORD REJECTION
-             * =========================================================
+             * 9. Record rejection.
              *
-             * Current bank_transfer_details migration does not have
-             * rejected_by, rejected_at, or rejection_reason columns.
-             *
-             * Therefore the reason is stored in notes.
+             * The current migration does not have rejected_by,
+             * rejected_at, or rejection_reason columns, so the
+             * rejection reason is appended to notes.
              */
             $bankDetails->verification_status =
                 self::VERIFICATION_REJECTED;
 
-            $existingNotes =
-                trim(
-                    (string) (
-                        $bankDetails->notes ?? ''
-                    )
-                );
+            $existingNotes = trim(
+                (string) ($bankDetails->notes ?? '')
+            );
 
-            $rejectionNote =
-                'Rejection: ' . $reason;
+            $rejectionNote = 'Rejection: ' . $reason;
 
-            $bankDetails->notes =
-                $existingNotes !== ''
-                    ? $existingNotes
-                        . PHP_EOL
-                        . $rejectionNote
-                    : $rejectionNote;
+            $bankDetails->notes = $existingNotes !== ''
+                ? $existingNotes . PHP_EOL . $rejectionNote
+                : $rejectionNote;
 
             $bankDetails->save();
 
             /*
-             * =========================================================
-             * 10. MARK PAYMENT AS FAILED
-             * =========================================================
+             * 10. Mark payment as failed.
              */
-            $payment->status =
-                PaymentStatus::FAILED;
-
-            $payment->failure_reason =
-                $reason;
+            $payment->status = PaymentStatus::FAILED;
+            $payment->failure_reason = $reason;
 
             $payment->save();
 
             /*
-             * =========================================================
-             * 11. DISPATCH REJECTION NOTIFICATION
-             * =========================================================
+             * 11. Dispatch rejection notification.
              */
             $this->dispatchNotification(
                 payment: $payment,
@@ -1175,62 +783,29 @@ class BankTransferService
             );
 
             /*
-             * =========================================================
-             * 12. AUDIT LOG
-             * =========================================================
+             * 12. Audit log.
              */
             Log::warning(
                 'Bank transfer payment rejected.',
                 [
-                    'request_id' =>
-                        $requestId,
-
-                    'payment_id' =>
-                        $payment->id,
-
-                    'payment_number' =>
-                        $payment->payment_number,
-
-                    'transaction_reference' =>
-                        $payment->transaction_reference,
-
-                    'transfer_reference' =>
-                        $bankDetails->transfer_reference,
-
-                    'invoice_id' =>
-                        $payment->invoice_id,
-
-                    'amount' =>
-                        $payment->amount,
-
-                    'currency' =>
-                        $payment->currency,
-
-                    'payment_method' =>
-                        PaymentMethod::BANK_TRANSFER->value,
-
-                    'status' =>
-                        PaymentStatus::FAILED->value,
-
-                    'verification_status' =>
-                        self::VERIFICATION_REJECTED,
-
-                    'rejected_by' =>
-                        $user->id,
-
-                    'reason' =>
-                        $reason,
-
+                    'request_id' => $requestId,
+                    'payment_id' => $payment->id,
+                    'payment_number' => $payment->payment_number,
+                    'transaction_reference' => $payment->transaction_reference,
+                    'transfer_reference' => $bankDetails->transfer_reference,
+                    'invoice_id' => $payment->invoice_id,
+                    'amount' => $payment->amount,
+                    'currency' => $payment->currency,
+                    'payment_method' => PaymentMethod::BANK_TRANSFER->value,
+                    'status' => PaymentStatus::FAILED->value,
+                    'verification_status' => self::VERIFICATION_REJECTED,
+                    'rejected_by' => $user->id,
+                    'reason' => $reason,
                     'notification_type' =>
                         PaymentNotificationService::BANK_TRANSFER_REJECTED,
                 ]
             );
 
-            /*
-             * =========================================================
-             * 13. RETURN FULLY LOADED PAYMENT
-             * =========================================================
-             */
             return $payment->fresh([
                 'invoice',
                 'citizen',
@@ -1244,7 +819,7 @@ class BankTransferService
     }
 
     /**
-     * Find a bank-transfer payment.
+     * Find a bank-transfer payment the user is allowed to view.
      */
     public function find(
         string $paymentId,
@@ -1265,38 +840,28 @@ class BankTransferService
 
         if (!$payment) {
             throw (new ModelNotFoundException())
-                ->setModel(
-                    Payment::class,
-                    [$paymentId]
-                );
+                ->setModel(Payment::class, [$paymentId]);
         }
 
-        $this->validateBankTransferPayment(
-            $payment
-        );
+        $this->validateBankTransferPayment($payment);
 
-        $this->authorizeView(
-            payment: $payment,
-            user: $user,
-        );
+        Gate::authorize('view', $payment);
 
         return $payment;
     }
 
     /**
-     * Get pending bank-transfer payments.
-     *
-     * This is the verification queue.
+     * Get pending bank-transfer payments within the user's
+     * permitted payment-access scope.
      */
     public function pending(
         User $user,
         int $perPage = 20,
     ): LengthAwarePaginator {
-        $this->authorizeVerification(
-            $user
-        );
+        $this->authorizeVerificationQueue($user);
 
-        return Payment::query()
+        return $this->paymentAccessService
+            ->queryFor($user)
             ->with([
                 'invoice',
                 'citizen',
@@ -1322,12 +887,23 @@ class BankTransferService
                 }
             )
             ->latest('created_at')
-            ->paginate(
-                min(
-                    max($perPage, 1),
-                    100
-                )
+            ->paginate(min(max($perPage, 1), 100));
+    }
+
+    /**
+     * Authorize access to the bank-transfer verification queue.
+     *
+     * Individual payment verification and rejection are authorized
+     * through PaymentPolicy using Gate::authorize().
+     */
+    protected function authorizeVerificationQueue(
+        User $user,
+    ): void {
+        if (!$user->can('payments.verify')) {
+            throw new AuthorizationException(
+                'You are not authorized to view pending bank-transfer payments.'
             );
+        }
     }
 
     /**
@@ -1336,8 +912,7 @@ class BankTransferService
     protected function validateInvoiceForPayment(
         Invoice $invoice,
     ): void {
-        $status =
-            $this->invoiceStatus($invoice);
+        $status = $this->invoiceStatus($invoice);
 
         if (
             !in_array(
@@ -1372,9 +947,7 @@ class BankTransferService
 
             if ($status === 'VOID') {
                 throw ValidationException::withMessages([
-                    'invoice_id' => [
-                        'This invoice has been voided and cannot receive a payment.',
-                    ],
+                    'This invoice has been voided and cannot receive a payment.',
                 ]);
             }
 
@@ -1385,10 +958,7 @@ class BankTransferService
             ]);
         }
 
-        $outstanding =
-            $this->calculateOutstandingAmount(
-                $invoice
-            );
+        $outstanding = $this->calculateOutstandingAmount($invoice);
 
         if (
             bccomp(
@@ -1419,50 +989,12 @@ class BankTransferService
             )
         );
 
-        if (
-            $method !== PaymentMethod::BANK_TRANSFER->value
-        ) {
+        if ($method !== PaymentMethod::BANK_TRANSFER->value) {
             throw ValidationException::withMessages([
                 'payment' => [
                     'The selected payment is not a bank transfer.',
                 ],
             ]);
-        }
-    }
-
-    /**
-     * Authorize bank-transfer verification/rejection.
-     */
-    protected function authorizeVerification(
-        User $user,
-    ): void {
-        if (
-            !$user->can(
-                'BANK_TRANSFER_PAYMENTS_VERIFY'
-            )
-        ) {
-            throw new AuthorizationException(
-                'You are not authorized to verify bank transfer payments.'
-            );
-        }
-    }
-
-    /**
-     * Authorize viewing a bank-transfer payment.
-     */
-    protected function authorizeView(
-        Payment $payment,
-        User $user,
-    ): void {
-        if (
-            !$user->can(
-                'view',
-                $payment
-            )
-        ) {
-            throw new AuthorizationException(
-                'You are not authorized to view this payment.'
-            );
         }
     }
 
@@ -1475,14 +1007,8 @@ class BankTransferService
         string $bankAccountId,
     ): void {
         $exists = BankTransferDetail::query()
-            ->where(
-                'transfer_reference',
-                $transferReference
-            )
-            ->where(
-                'bank_account_id',
-                $bankAccountId
-            )
+            ->where('transfer_reference', $transferReference)
+            ->where('bank_account_id', $bankAccountId)
             ->exists();
 
         if ($exists) {
@@ -1502,25 +1028,19 @@ class BankTransferService
     protected function calculateOutstandingAmount(
         Invoice $invoice,
     ): string {
-        $invoiceTotal =
-            $this->invoiceTotal($invoice);
+        $invoiceTotal = $this->invoiceTotal($invoice);
 
-        $completedAmount =
-            Payment::query()
-                ->where(
-                    'invoice_id',
-                    $invoice->getKey()
-                )
-                ->where(
-                    'status',
-                    PaymentStatus::COMPLETED->value
-                )
-                ->sum('amount');
+        $completedAmount = Payment::query()
+            ->where('invoice_id', $invoice->getKey())
+            ->where(
+                'status',
+                PaymentStatus::COMPLETED->value
+            )
+            ->sum('amount');
 
-        $completedAmount =
-            $this->normalizeMoney(
-                $completedAmount
-            );
+        $completedAmount = $this->normalizeMoney(
+            $completedAmount
+        );
 
         if (
             bccomp(
@@ -1532,12 +1052,11 @@ class BankTransferService
             return '0.0000';
         }
 
-        $outstanding =
-            bcsub(
-                $invoiceTotal,
-                $completedAmount,
-                self::MONEY_SCALE
-            );
+        $outstanding = bcsub(
+            $invoiceTotal,
+            $completedAmount,
+            self::MONEY_SCALE
+        );
 
         if (
             bccomp(
@@ -1577,41 +1096,20 @@ class BankTransferService
     protected function applyPaymentToInvoice(
         Invoice $invoice,
     ): void {
-        /*
-         * =========================================================
-         * 1. INVOICE TOTAL
-         * =========================================================
-         */
-        $invoiceTotal =
-            $this->invoiceTotal($invoice);
+        $invoiceTotal = $this->invoiceTotal($invoice);
 
-        /*
-         * =========================================================
-         * 2. COMPLETED PAYMENTS
-         * =========================================================
-         */
-        $completedAmount =
-            Payment::query()
-                ->where(
-                    'invoice_id',
-                    $invoice->getKey()
-                )
-                ->where(
-                    'status',
-                    PaymentStatus::COMPLETED->value
-                )
-                ->sum('amount');
+        $completedAmount = Payment::query()
+            ->where('invoice_id', $invoice->getKey())
+            ->where(
+                'status',
+                PaymentStatus::COMPLETED->value
+            )
+            ->sum('amount');
 
-        $paidAmount =
-            $this->normalizeMoney(
-                $completedAmount
-            );
+        $paidAmount = $this->normalizeMoney(
+            $completedAmount
+        );
 
-        /*
-         * =========================================================
-         * 3. OVERPAYMENT PROTECTION
-         * =========================================================
-         */
         if (
             bccomp(
                 $paidAmount,
@@ -1622,17 +1120,10 @@ class BankTransferService
             Log::error(
                 'Completed payments exceed invoice total.',
                 [
-                    'invoice_id' =>
-                        $invoice->id,
-
-                    'invoice_total' =>
-                        $invoiceTotal,
-
-                    'paid_amount' =>
-                        $paidAmount,
-
-                    'money_scale' =>
-                        self::MONEY_SCALE,
+                    'invoice_id' => $invoice->id,
+                    'invoice_total' => $invoiceTotal,
+                    'paid_amount' => $paidAmount,
+                    'money_scale' => self::MONEY_SCALE,
                 ]
             );
 
@@ -1643,17 +1134,11 @@ class BankTransferService
             ]);
         }
 
-        /*
-         * =========================================================
-         * 4. BALANCE DUE
-         * =========================================================
-         */
-        $balanceDue =
-            bcsub(
-                $invoiceTotal,
-                $paidAmount,
-                self::MONEY_SCALE
-            );
+        $balanceDue = bcsub(
+            $invoiceTotal,
+            $paidAmount,
+            self::MONEY_SCALE
+        );
 
         if (
             bccomp(
@@ -1662,26 +1147,12 @@ class BankTransferService
                 self::MONEY_SCALE
             ) < 0
         ) {
-            $balanceDue =
-                '0.0000';
+            $balanceDue = '0.0000';
         }
 
-        /*
-         * =========================================================
-         * 5. UPDATE FINANCIAL VALUES
-         * =========================================================
-         */
-        $invoice->paid_amount =
-            $paidAmount;
+        $invoice->paid_amount = $paidAmount;
+        $invoice->balance_due = $balanceDue;
 
-        $invoice->balance_due =
-            $balanceDue;
-
-        /*
-         * =========================================================
-         * 6. UPDATE INVOICE STATUS
-         * =========================================================
-         */
         if (
             bccomp(
                 $balanceDue,
@@ -1689,41 +1160,28 @@ class BankTransferService
                 self::MONEY_SCALE
             ) === 0
         ) {
-            $invoice->status =
-                'PAID';
+            $invoice->status = 'PAID';
 
             if ($invoice->paid_at === null) {
-                $invoice->paid_at =
-                    now();
+                $invoice->paid_at = now();
             }
         } else {
-            $invoice->status =
-                'PARTIALLY_PAID';
-
-            $invoice->paid_at =
-                null;
+            $invoice->status = 'PARTIALLY_PAID';
+            $invoice->paid_at = null;
         }
 
-        /*
-         * =========================================================
-         * 7. SAVE
-         * =========================================================
-         */
         $invoice->save();
     }
 
     /**
      * Determine which successful-payment SMS should be sent.
-     *
-     * Exactly one successful-payment notification is generated.
      */
     protected function notificationTypeAfterPayment(
         Invoice $invoice,
     ): string {
-        $balanceDue =
-            $this->normalizeMoney(
-                $invoice->balance_due
-            );
+        $balanceDue = $this->normalizeMoney(
+            $invoice->balance_due
+        );
 
         if (
             bccomp(
@@ -1739,12 +1197,7 @@ class BankTransferService
     }
 
     /**
-     * Dispatch a payment notification.
-     *
-     * afterCommit() is critical here.
-     *
-     * The notification job must not run before the payment,
-     * invoice, receipt, and verification changes are committed.
+     * Dispatch a payment notification after database commit.
      */
     protected function dispatchNotification(
         Payment $payment,
@@ -1758,29 +1211,17 @@ class BankTransferService
         Log::info(
             'Payment notification job dispatched.',
             [
-                'payment_id' =>
-                    $payment->id,
-
-                'payment_number' =>
-                    $payment->payment_number,
-
-                'notification_type' =>
-                    $notificationType,
-
-                'queue' =>
-                    'payment-notifications',
-
-                'after_commit' =>
-                    true,
+                'payment_id' => $payment->id,
+                'payment_number' => $payment->payment_number,
+                'notification_type' => $notificationType,
+                'queue' => 'payment-notifications',
+                'after_commit' => true,
             ]
         );
     }
 
     /**
      * Store bank-transfer evidence.
-     *
-     * The File belongs to BankTransferDetail through the
-     * polymorphic fileable relationship.
      */
     protected function storeEvidence(
         UploadedFile $file,
@@ -1795,15 +1236,6 @@ class BankTransferService
             ]);
         }
 
-        /*
-         * StorageService:
-         *
-         *     UploadedFile
-         *         ↓
-         *     physical storage
-         *         +
-         *     files table
-         */
         $storedFile = $this->storageService->upload(
             uploadedFile: $file,
             folder: self::EVIDENCE_FOLDER,
@@ -1812,14 +1244,6 @@ class BankTransferService
             visibility: self::EVIDENCE_VISIBILITY,
         );
 
-        /*
-         * Establish:
-         *
-         *     files.fileable_type
-         *     files.fileable_id
-         *
-         * pointing to BankTransferDetail.
-         */
         $this->storageService->attachToModel(
             file: $storedFile,
             model: $bankDetails,
@@ -1893,31 +1317,23 @@ class BankTransferService
 
     /**
      * Generate internal municipal transaction reference.
-     *
-     * Example:
-     *
-     *     TXN-01M44CA6FD18N4K3DG7VY47J4K
      */
     protected function generateTransactionReference(): string
     {
-        return 'TXN-' .
-            strtoupper(
-                Str::ulid()->toBase32()
-            );
+        return 'TXN-' . strtoupper(
+            Str::ulid()->toBase32()
+        );
     }
 
     /**
      * Normalize a positive payment amount.
      *
-     * BCMath is used to avoid binary floating-point arithmetic.
+     * BCMath avoids binary floating-point arithmetic.
      */
     protected function normalizeAmount(
         mixed $amount,
     ): string {
-        if (
-            $amount === null
-            || $amount === ''
-        ) {
+        if ($amount === null || $amount === '') {
             throw ValidationException::withMessages([
                 'amount' => [
                     'A payment amount is required.',
@@ -1937,18 +1353,9 @@ class BankTransferService
             ]);
         }
 
-        $value =
-            trim((string) $amount);
+        $value = trim((string) $amount);
 
-        /*
-         * Reject scientific notation and malformed decimals.
-         */
-        if (
-            !preg_match(
-                '/^\d+(?:\.\d+)?$/',
-                $value
-            )
-        ) {
+        if (!preg_match('/^\d+(?:\.\d+)?$/', $value)) {
             throw ValidationException::withMessages([
                 'amount' => [
                     'The payment amount must be a valid decimal number.',
@@ -1956,18 +1363,11 @@ class BankTransferService
             ]);
         }
 
-        /*
-         * Maximum four decimal places.
-         */
-        $decimalPosition =
-            strpos($value, '.');
+        $decimalPosition = strpos($value, '.');
 
         if (
             $decimalPosition !== false
-            && strlen($value)
-                - $decimalPosition
-                - 1
-                > self::MONEY_SCALE
+            && strlen($value) - $decimalPosition - 1 > self::MONEY_SCALE
         ) {
             throw ValidationException::withMessages([
                 'amount' => [
@@ -1976,9 +1376,6 @@ class BankTransferService
             ]);
         }
 
-        /*
-         * Must be greater than zero.
-         */
         if (
             bccomp(
                 $value,
@@ -2006,10 +1403,7 @@ class BankTransferService
     protected function normalizeMoney(
         mixed $amount,
     ): string {
-        if (
-            $amount === null
-            || $amount === ''
-        ) {
+        if ($amount === null || $amount === '') {
             return '0.0000';
         }
 
@@ -2023,39 +1417,19 @@ class BankTransferService
             );
         }
 
-        $value =
-            trim((string) $amount);
+        $value = trim((string) $amount);
 
-        /*
-         * Monetary values must be plain decimal strings.
-         *
-         * This intentionally rejects scientific notation and
-         * malformed numeric values.
-         */
-        if (
-            !preg_match(
-                '/^-?\d+(?:\.\d+)?$/',
-                $value
-            )
-        ) {
+        if (!preg_match('/^-?\d+(?:\.\d+)?$/', $value)) {
             throw new RuntimeException(
                 'Invalid monetary value.'
             );
         }
 
-        /*
-         * Prevent values with more precision than the payment
-         * domain supports.
-         */
-        $decimalPosition =
-            strpos($value, '.');
+        $decimalPosition = strpos($value, '.');
 
         if (
             $decimalPosition !== false
-            && strlen($value)
-                - $decimalPosition
-                - 1
-                > self::MONEY_SCALE
+            && strlen($value) - $decimalPosition - 1 > self::MONEY_SCALE
         ) {
             throw new RuntimeException(
                 'Monetary value exceeds the supported decimal precision.'

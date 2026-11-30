@@ -6,6 +6,7 @@ use App\Models\CashReconciliation;
 use App\Models\InterestRule;
 use App\Models\LeaseAmendment;
 use App\Models\MeasurementUnit;
+use App\Models\Payment;
 use App\Models\PenaltyRule;
 use App\Models\RevenueCategory;
 use App\Models\RevenueService;
@@ -16,6 +17,7 @@ use App\Policies\CashReconciliationPolicy;
 use App\Policies\InterestRulePolicy;
 use App\Policies\LeaseAmendmentPolicy;
 use App\Policies\MeasurementUnitPolicy;
+use App\Policies\PaymentPolicy;
 use App\Policies\PenaltyRulePolicy;
 use App\Policies\PermissionPolicy;
 use App\Policies\RevenueCategoryPolicy;
@@ -56,55 +58,27 @@ class AppServiceProvider extends ServiceProvider
         |--------------------------------------------------------------------------
         */
 
-        Gate::policy(
-            Role::class,
-            RolePolicy::class
-        );
+        Gate::policy(Role::class, RolePolicy::class);
 
-        Gate::policy(
-            Permission::class,
-            PermissionPolicy::class
-        );
+        Gate::policy(Permission::class, PermissionPolicy::class);
 
-        Gate::policy(
-            MeasurementUnit::class,
-            MeasurementUnitPolicy::class
-        );
+        Gate::policy(MeasurementUnit::class, MeasurementUnitPolicy::class);
 
-        Gate::policy(
-            RevenueCategory::class,
-            RevenueCategoryPolicy::class
-        );
+        Gate::policy(RevenueCategory::class, RevenueCategoryPolicy::class);
 
-        Gate::policy(
-            RevenueService::class,
-            RevenueServicePolicy::class
-        );
+        Gate::policy(RevenueService::class, RevenueServicePolicy::class);
 
-        Gate::policy(
-            ServiceAccessRule::class,
-            ServiceAccessRulePolicy::class
-        );
+        Gate::policy(ServiceAccessRule::class, ServiceAccessRulePolicy::class);
 
-        Gate::policy(
-            PenaltyRule::class,
-            PenaltyRulePolicy::class
-        );
+        Gate::policy(PenaltyRule::class, PenaltyRulePolicy::class);
 
-        Gate::policy(
-            InterestRule::class,
-            InterestRulePolicy::class
-        );
+        Gate::policy(InterestRule::class, InterestRulePolicy::class);
 
-        Gate::policy(
-            LeaseAmendment::class,
-            LeaseAmendmentPolicy::class
-        );
+        Gate::policy(LeaseAmendment::class, LeaseAmendmentPolicy::class);
 
-        Gate::policy(
-            CashReconciliation::class,
-            CashReconciliationPolicy::class
-        );
+        Gate::policy(CashReconciliation::class, CashReconciliationPolicy::class);
+
+        Gate::policy(Payment::class, PaymentPolicy::class);
 
         /*
         |--------------------------------------------------------------------------

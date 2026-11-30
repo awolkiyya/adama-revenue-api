@@ -50,4 +50,34 @@ class PaymentPolicy
             ->whereKey($payment->getKey())
             ->exists();
     }
+
+    /**
+     * Determine whether the user can verify bank transfers.
+     */
+    public function verify(User $user, Payment $payment): bool
+    {
+        if (! $this->hasPermission($user, 'payments.verify')) {
+            return false;
+        }
+
+        return $this->paymentAccessService
+            ->queryFor($user)
+            ->whereKey($payment->getKey())
+            ->exists();
+    }
+
+    /**
+     * Determine whether the user can reject bank transfers.
+     */
+    public function reject(User $user, Payment $payment): bool
+    {
+        if (! $this->hasPermission($user, 'payments.reject')) {
+            return false;
+        }
+
+        return $this->paymentAccessService
+            ->queryFor($user)
+            ->whereKey($payment->getKey())
+            ->exists();
+    }
 }

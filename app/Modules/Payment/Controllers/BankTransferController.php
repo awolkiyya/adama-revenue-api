@@ -1,8 +1,11 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Modules\Payment\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Models\Payment;
 use App\Modules\Payment\Requests\BankTransferPaymentRequest;
 use App\Modules\Payment\Requests\RejectBankTransferRequest;
 use App\Modules\Payment\Requests\VerifyBankTransferRequest;
@@ -12,6 +15,7 @@ use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -29,16 +33,8 @@ class BankTransferController extends Controller
      *
      * POST /api/v1/bank-transfers
      *
-     * Workflow:
-     *
-     *     Bank Transfer Submitted
-     *              ↓
-     *           PENDING
-     *              ↓
-     *      Waiting for Verification
-     *
-     * The payment is NOT financially completed
-     * until an authorized officer verifies it.
+     * The payment remains PENDING until an authorized officer
+     * verifies it.
      */
     public function store(
         BankTransferPaymentRequest $request
@@ -76,7 +72,8 @@ class BankTransferController extends Controller
         } catch (AuthorizationException $e) {
 
             return $this->authorizationErrorResponse(
-                message: $e->getMessage() ?: 'You are not authorized to submit this payment.',
+                message: $e->getMessage()
+                    ?: 'You are not authorized to submit this payment.',
                 requestId: $requestId,
             );
 
@@ -90,7 +87,8 @@ class BankTransferController extends Controller
         } catch (ConflictHttpException $e) {
 
             return $this->conflictResponse(
-                message: $e->getMessage() ?: 'The payment could not be processed because of a conflict.',
+                message: $e->getMessage()
+                    ?: 'The payment could not be processed because of a conflict.',
                 requestId: $requestId,
             );
 
@@ -110,10 +108,8 @@ class BankTransferController extends Controller
             );
 
             return $this->serverErrorResponse(
-                message:
-                    'Unable to submit the bank transfer payment.',
-                requestId:
-                    $requestId,
+                message: 'Unable to submit the bank transfer payment.',
+                requestId: $requestId,
             );
         }
     }
@@ -123,20 +119,8 @@ class BankTransferController extends Controller
      *
      * POST /api/v1/bank-transfers/{payment}/verify
      *
-     * Workflow:
-     *
-     *     PENDING
-     *        ↓
-     *   Officer Verification
-     *        ↓
-     *    COMPLETED
-     *        ↓
-     *   Invoice Updated
-     *        ↓
-     *   Receipt Generated
-     *
-     * Verification and financial completion are
-     * one controlled business operation.
+     * Authorization is handled by PaymentPolicy through Gate
+     * before the service processes the payment.
      */
     public function verify(
         VerifyBankTransferRequest $request,
@@ -151,7 +135,24 @@ class BankTransferController extends Controller
                 return $this->unauthenticatedResponse($requestId);
             }
 
-            $paymentModel = $this->bankTransferService->verify(
+            /*
+             * Load the exact payment and authorize it before
+             * calling the service.
+             *
+             * This also protects the service's idempotent
+             * completed-payment return.
+             */
+            $paymentModel = Payment::query()
+                ->whereKey($payment)
+                ->firstOrFail();
+
+            Gate::authorize('verify', $paymentModel);
+
+            /*
+             * The service handles locking, validation,
+             * completion, receipt generation and notifications.
+             */
+            $verifiedPayment = $this->bankTransferService->verify(
                 paymentId: $payment,
                 user: $user,
                 verificationNotes: $request->validated(
@@ -164,7 +165,7 @@ class BankTransferController extends Controller
                 'success' => true,
                 'message' =>
                     'Bank transfer payment verified and completed successfully.',
-                'data' => new PaymentResource($paymentModel),
+                'data' => new PaymentResource($verifiedPayment),
                 'request_id' => $requestId,
             ]);
 
@@ -178,7 +179,8 @@ class BankTransferController extends Controller
         } catch (AuthorizationException $e) {
 
             return $this->authorizationErrorResponse(
-                message: $e->getMessage() ?: 'You are not authorized to verify this payment.',
+                message: $e->getMessage()
+                    ?: 'You are not authorized to verify this payment.',
                 requestId: $requestId,
             );
 
@@ -192,7 +194,8 @@ class BankTransferController extends Controller
         } catch (ConflictHttpException $e) {
 
             return $this->conflictResponse(
-                message: $e->getMessage() ?: 'The payment cannot be verified in its current state.',
+                message: $e->getMessage()
+                    ?: 'The payment cannot be verified in its current state.',
                 requestId: $requestId,
             );
 
@@ -210,10 +213,8 @@ class BankTransferController extends Controller
             );
 
             return $this->serverErrorResponse(
-                message:
-                    'Unable to verify the bank transfer payment.',
-                requestId:
-                    $requestId,
+                message: 'Unable to verify the bank transfer payment.',
+                requestId: $requestId,
             );
         }
     }
@@ -223,18 +224,8 @@ class BankTransferController extends Controller
      *
      * POST /api/v1/bank-transfers/{payment}/reject
      *
-     * Workflow:
-     *
-     *     PENDING
-     *        ↓
-     *   Officer Review
-     *        ↓
-     *      FAILED
-     *
-     * Rejection does not delete the payment.
-     *
-     * The failed payment remains in the financial
-     * audit trail.
+     * Authorization is handled by PaymentPolicy through Gate
+     * before the service processes the payment.
      */
     public function reject(
         RejectBankTransferRequest $request,
@@ -249,6 +240,20 @@ class BankTransferController extends Controller
                 return $this->unauthenticatedResponse($requestId);
             }
 
+            /*
+             * Load the exact payment and authorize it before
+             * calling the service.
+             */
+            $paymentModel = Payment::query()
+                ->whereKey($payment)
+                ->firstOrFail();
+
+            Gate::authorize('reject', $paymentModel);
+
+            /*
+             * The service handles the rejection transaction,
+             * status changes and notification.
+             */
             $rejectedPayment = $this->bankTransferService->reject(
                 paymentId: $payment,
                 user: $user,
@@ -274,7 +279,8 @@ class BankTransferController extends Controller
         } catch (AuthorizationException $e) {
 
             return $this->authorizationErrorResponse(
-                message: $e->getMessage() ?: 'You are not authorized to reject this payment.',
+                message: $e->getMessage()
+                    ?: 'You are not authorized to reject this payment.',
                 requestId: $requestId,
             );
 
@@ -288,7 +294,8 @@ class BankTransferController extends Controller
         } catch (ConflictHttpException $e) {
 
             return $this->conflictResponse(
-                message: $e->getMessage() ?: 'The payment cannot be rejected in its current state.',
+                message: $e->getMessage()
+                    ?: 'The payment cannot be rejected in its current state.',
                 requestId: $requestId,
             );
 
@@ -306,10 +313,8 @@ class BankTransferController extends Controller
             );
 
             return $this->serverErrorResponse(
-                message:
-                    'Unable to reject the bank transfer payment.',
-                requestId:
-                    $requestId,
+                message: 'Unable to reject the bank transfer payment.',
+                requestId: $requestId,
             );
         }
     }
@@ -399,4 +404,3 @@ class BankTransferController extends Controller
         ], 500);
     }
 }
-
