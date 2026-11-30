@@ -1117,7 +1117,7 @@ class PermissionSeeder extends Seeder
 
             // Own assessments.
             [
-                'name' => 'assessment.view-own',
+                'name' => 'assessment.view_own',
                 'label' => 'View Own Assessments',
                 'module' => 'assessment',
                 'description' => 'Allows viewing assessments created by the authenticated user.',
@@ -1126,7 +1126,7 @@ class PermissionSeeder extends Seeder
 
             // Assessments within authorized scope.
             [
-                'name' => 'assessment.view-any',
+                'name' => 'assessment.view_any',
                 'label' => 'View Assessments Within Scope',
                 'module' => 'assessment',
                 'description' => 'Allows viewing assessments within the user’s authorized administrative and sector scope, enforced by authorization services.',
@@ -1241,7 +1241,7 @@ class PermissionSeeder extends Seeder
 
             // View invoices created by the authenticated user.
             [
-                'name' => 'invoices.view-own',
+                'name' => 'invoices.view_own',
                 'label' => 'View Own Invoices',
                 'module' => 'invoices',
                 'description' => 'Allows viewing invoices created by the authenticated user.',
@@ -1250,7 +1250,7 @@ class PermissionSeeder extends Seeder
 
             // View invoices within authorized administrative and sector scope.
             [
-                'name' => 'invoices.view-any',
+                'name' => 'invoices.view_any',
                 'label' => 'View Invoices Within Scope',
                 'module' => 'invoices',
                 'description' => 'Allows viewing invoices within the user’s authorized administrative and sector scope, enforced by authorization services.',
@@ -1378,7 +1378,7 @@ class PermissionSeeder extends Seeder
 
             // View only payments processed by the authenticated user.
             [
-                'name' => 'payments.view-own',
+                'name' => 'payments.view_own',
                 'label' => 'View Own Payments',
                 'module' => 'payments',
                 'description' => 'Allows viewing payment records personally processed by the authenticated user.',
@@ -1387,7 +1387,7 @@ class PermissionSeeder extends Seeder
 
             // View payments within the user's authorized administrative and sector scope.
             [
-                'name' => 'payments.view-any',
+                'name' => 'payments.view_any',
                 'label' => 'View Payments Within Scope',
                 'module' => 'payments',
                 'description' => 'Allows viewing payment records within the user’s authorized administrative and sector scope, enforced by authorization services.',
