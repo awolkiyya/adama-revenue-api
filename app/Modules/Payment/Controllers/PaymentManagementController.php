@@ -15,6 +15,7 @@ use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Throwable;
@@ -32,14 +33,6 @@ class PaymentManagementController extends Controller
     |--------------------------------------------------------------------------
     | List Payments
     |--------------------------------------------------------------------------
-    |
-    | Authorization:
-    |
-    | 1. PaymentPolicy checks module and visibility permissions.
-    | 2. PaymentAccessService applies record-level visibility.
-    | 3. AdministrativeScopeService enforces administrative hierarchy.
-    | 4. SectorAccessService enforces sector and assessment restrictions.
-    |
     */
 
     public function index(Request $request): JsonResponse
@@ -47,24 +40,15 @@ class PaymentManagementController extends Controller
         $requestId = $request->header('X-Request-ID')
             ?? (string) Str::uuid();
 
-        Log::info(
-            'Payment management listing request started.',
-            [
-                'request_id' => $requestId,
-                'user_id' => $request->user()?->id,
-                'filters' => $request->query(),
-                'ip' => $request->ip(),
-                'user_agent' => $request->userAgent(),
-            ]
-        );
+        Log::info('Payment management listing request started.', [
+            'request_id' => $requestId,
+            'user_id' => $request->user()?->id,
+            'filters' => $request->query(),
+            'ip' => $request->ip(),
+            'user_agent' => $request->userAgent(),
+        ]);
 
         try {
-            /*
-            |--------------------------------------------------------------------------
-            | Authentication
-            |--------------------------------------------------------------------------
-            */
-
             $user = $request->user();
 
             if (! $user) {
@@ -83,36 +67,17 @@ class PaymentManagementController extends Controller
             }
 
             /*
-            |--------------------------------------------------------------------------
-            | Policy Authorization
-            |--------------------------------------------------------------------------
-            |
-            | Requires:
-            |
-            | - payments.view
-            | - payments.view-own OR payments.view-any
-            |
-            */
-
+             * Policy authorization:
+             * payments.view and the appropriate visibility permission.
+             */
             $this->authorize('viewAny', Payment::class);
 
             /*
-            |--------------------------------------------------------------------------
-            | Build Authorized Payment Query
-            |--------------------------------------------------------------------------
-            |
-            | Only records accessible to this user are returned.
-            |
-            */
-
+             * Retrieve only payments accessible to this user.
+             */
             $query = $this->paymentAccessService->queryFor($user);
 
-            /*
-            |--------------------------------------------------------------------------
-            | Search
-            |--------------------------------------------------------------------------
-            */
-
+            // Search
             if ($request->filled('search')) {
                 $search = $request->string('search')->toString();
 
@@ -140,12 +105,7 @@ class PaymentManagementController extends Controller
                 });
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Transaction Reference
-            |--------------------------------------------------------------------------
-            */
-
+            // Transaction reference
             if ($request->filled('transaction_reference')) {
                 $query->where(
                     'transaction_reference',
@@ -153,12 +113,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Invoice
-            |--------------------------------------------------------------------------
-            */
-
+            // Invoice
             if ($request->filled('invoice_id')) {
                 $query->where(
                     'invoice_id',
@@ -166,12 +121,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Citizen
-            |--------------------------------------------------------------------------
-            */
-
+            // Citizen
             if ($request->filled('citizen_id')) {
                 $query->where(
                     'citizen_id',
@@ -179,12 +129,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Payment Method
-            |--------------------------------------------------------------------------
-            */
-
+            // Payment method
             if ($request->filled('payment_method')) {
                 $query->where(
                     'payment_method',
@@ -192,12 +137,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Payment Source
-            |--------------------------------------------------------------------------
-            */
-
+            // Payment source
             if ($request->filled('payment_source')) {
                 $query->where(
                     'payment_source',
@@ -205,12 +145,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Payment Status
-            |--------------------------------------------------------------------------
-            */
-
+            // Payment status
             if ($request->filled('status')) {
                 $query->where(
                     'status',
@@ -218,12 +153,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Currency
-            |--------------------------------------------------------------------------
-            */
-
+            // Currency
             if ($request->filled('currency')) {
                 $query->where(
                     'currency',
@@ -231,12 +161,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Amount From
-            |--------------------------------------------------------------------------
-            */
-
+            // Amount from
             if ($request->filled('amount_from')) {
                 $query->where(
                     'amount',
@@ -245,12 +170,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Amount To
-            |--------------------------------------------------------------------------
-            */
-
+            // Amount to
             if ($request->filled('amount_to')) {
                 $query->where(
                     'amount',
@@ -259,12 +179,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Payment Date From
-            |--------------------------------------------------------------------------
-            */
-
+            // Payment date from
             if ($request->filled('payment_date_from')) {
                 $dateFrom = $request->input('payment_date_from');
 
@@ -303,12 +218,7 @@ class PaymentManagementController extends Controller
                 });
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Payment Date To
-            |--------------------------------------------------------------------------
-            */
-
+            // Payment date to
             if ($request->filled('payment_date_to')) {
                 $dateTo = $request->input('payment_date_to');
 
@@ -347,12 +257,7 @@ class PaymentManagementController extends Controller
                 });
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Verification Date From
-            |--------------------------------------------------------------------------
-            */
-
+            // Verification date from
             if ($request->filled('verified_from')) {
                 $query->whereDate(
                     'verified_at',
@@ -361,12 +266,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Verification Date To
-            |--------------------------------------------------------------------------
-            */
-
+            // Verification date to
             if ($request->filled('verified_to')) {
                 $query->whereDate(
                     'verified_at',
@@ -375,12 +275,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Sorting
-            |--------------------------------------------------------------------------
-            */
-
+            // Sorting
             $allowedSorts = [
                 'created_at',
                 'amount',
@@ -406,73 +301,36 @@ class PaymentManagementController extends Controller
 
             $query->orderBy($sortBy, $sortDirection);
 
-            /*
-            |--------------------------------------------------------------------------
-            | Pagination
-            |--------------------------------------------------------------------------
-            */
-
+            // Pagination
             $perPage = (int) $request->input('per_page', 25);
-
             $perPage = min(max($perPage, 1), 100);
 
-            /*
-            |--------------------------------------------------------------------------
-            | Eager Loading
-            |--------------------------------------------------------------------------
-            */
-
+            // Eager loading
             $query->with([
                 'invoice',
                 'citizen',
-
                 'processedBy',
                 'verifiedBy',
-
                 'cashDetails.receivedBy',
-
                 'bankTransferDetails.bankAccount',
                 'bankTransferDetails.verifiedBy',
                 'bankTransferDetails.files',
-
                 'onlineDetails.paymentProvider',
-
                 'receipt.issuedBy',
             ]);
 
-            /*
-            |--------------------------------------------------------------------------
-            | Execute Query
-            |--------------------------------------------------------------------------
-            */
-
             $payments = $query->paginate($perPage);
-
-            /*
-            |--------------------------------------------------------------------------
-            | Transform Resources
-            |--------------------------------------------------------------------------
-            */
 
             $paymentData = PaymentResource::collection($payments);
 
-            /*
-            |--------------------------------------------------------------------------
-            | Response
-            |--------------------------------------------------------------------------
-            */
-
-            Log::info(
-                'Payment management listing completed successfully.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $user->id,
-                    'current_page' => $payments->currentPage(),
-                    'per_page' => $payments->perPage(),
-                    'last_page' => $payments->lastPage(),
-                    'total' => $payments->total(),
-                ]
-            );
+            Log::info('Payment management listing completed successfully.', [
+                'request_id' => $requestId,
+                'user_id' => $user->id,
+                'current_page' => $payments->currentPage(),
+                'per_page' => $payments->perPage(),
+                'last_page' => $payments->lastPage(),
+                'total' => $payments->total(),
+            ]);
 
             return response()->json([
                 'success' => true,
@@ -491,19 +349,16 @@ class PaymentManagementController extends Controller
         } catch (AuthorizationException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            Log::error(
-                'Payment management listing failed.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $request->user()?->id,
-                    'filters' => $request->query(),
-                    'exception' => $exception::class,
-                    'message' => $exception->getMessage(),
-                    'file' => $exception->getFile(),
-                    'line' => $exception->getLine(),
-                    'trace' => $exception->getTraceAsString(),
-                ]
-            );
+            Log::error('Payment management listing failed.', [
+                'request_id' => $requestId,
+                'user_id' => $request->user()?->id,
+                'filters' => $request->query(),
+                'exception' => $exception::class,
+                'message' => $exception->getMessage(),
+                'file' => $exception->getFile(),
+                'line' => $exception->getLine(),
+                'trace' => $exception->getTraceAsString(),
+            ]);
 
             return ApiResponse::error(
                 'Unable to retrieve payments.',
@@ -525,24 +380,15 @@ class PaymentManagementController extends Controller
         $requestId = $request->header('X-Request-ID')
             ?? (string) Str::uuid();
 
-        Log::info(
-            'Payment management detail request started.',
-            [
-                'request_id' => $requestId,
-                'user_id' => $request->user()?->id,
-                'payment_id' => $payment,
-                'ip' => $request->ip(),
-                'user_agent' => $request->userAgent(),
-            ]
-        );
+        Log::info('Payment management detail request started.', [
+            'request_id' => $requestId,
+            'user_id' => $request->user()?->id,
+            'payment_id' => $payment,
+            'ip' => $request->ip(),
+            'user_agent' => $request->userAgent(),
+        ]);
 
         try {
-            /*
-            |--------------------------------------------------------------------------
-            | Authentication
-            |--------------------------------------------------------------------------
-            */
-
             $user = $request->user();
 
             if (! $user) {
@@ -561,16 +407,6 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Retrieve Payment Within Authorized Scope
-            |--------------------------------------------------------------------------
-            |
-            | Querying through PaymentAccessService ensures that
-            | inaccessible payment records are not exposed.
-            |
-            */
-
             $paymentModel = $this->paymentAccessService
                 ->queryFor($user)
                 ->with([
@@ -578,19 +414,14 @@ class PaymentManagementController extends Controller
                     'invoice.items.assessmentService.assessment',
                     'invoice.items.paymentSchedule',
                     'invoice.citizen',
-
                     'citizen',
                     'processedBy',
                     'verifiedBy',
-
                     'cashDetails.receivedBy',
-
                     'bankTransferDetails.bankAccount',
                     'bankTransferDetails.verifiedBy',
                     'bankTransferDetails.files',
-
                     'onlineDetails.paymentProvider',
-
                     'receipt.issuedBy',
                     'files',
                 ])
@@ -612,43 +443,19 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Policy Authorization
-            |--------------------------------------------------------------------------
-            |
-            | Requires payments.view and verifies record-level access.
-            |
-            */
-
             $this->authorize('view', $paymentModel);
 
-            /*
-            |--------------------------------------------------------------------------
-            | Success Logging
-            |--------------------------------------------------------------------------
-            */
-
-            Log::info(
-                'Payment management detail retrieved successfully.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $user->id,
-                    'payment_id' => $paymentModel->id,
-                    'payment_number' => $paymentModel->payment_number,
-                    'status' => $this->safeEnumValue($paymentModel->status),
-                    'invoice_id' => $paymentModel->invoice_id,
-                    'invoice_items_count' => $paymentModel->invoice
-                        ? $paymentModel->invoice->items->count()
-                        : 0,
-                ]
-            );
-
-            /*
-            |--------------------------------------------------------------------------
-            | Response
-            |--------------------------------------------------------------------------
-            */
+            Log::info('Payment management detail retrieved successfully.', [
+                'request_id' => $requestId,
+                'user_id' => $user->id,
+                'payment_id' => $paymentModel->id,
+                'payment_number' => $paymentModel->payment_number,
+                'status' => $this->safeEnumValue($paymentModel->status),
+                'invoice_id' => $paymentModel->invoice_id,
+                'invoice_items_count' => $paymentModel->invoice
+                    ? $paymentModel->invoice->items->count()
+                    : 0,
+            ]);
 
             return ApiResponse::success(
                 new PaymentResource($paymentModel),
@@ -657,19 +464,16 @@ class PaymentManagementController extends Controller
         } catch (AuthorizationException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            Log::error(
-                'Payment management detail retrieval failed.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $request->user()?->id,
-                    'payment_id' => $payment,
-                    'exception' => $exception::class,
-                    'message' => $exception->getMessage(),
-                    'file' => $exception->getFile(),
-                    'line' => $exception->getLine(),
-                    'trace' => $exception->getTraceAsString(),
-                ]
-            );
+            Log::error('Payment management detail retrieval failed.', [
+                'request_id' => $requestId,
+                'user_id' => $request->user()?->id,
+                'payment_id' => $payment,
+                'exception' => $exception::class,
+                'message' => $exception->getMessage(),
+                'file' => $exception->getFile(),
+                'line' => $exception->getLine(),
+                'trace' => $exception->getTraceAsString(),
+            ]);
 
             return ApiResponse::error(
                 'Unable to retrieve payment.',
@@ -677,7 +481,6 @@ class PaymentManagementController extends Controller
             );
         }
     }
-
 
     /*
     |--------------------------------------------------------------------------
@@ -692,16 +495,13 @@ class PaymentManagementController extends Controller
         $requestId = $request->header('X-Request-ID')
             ?? (string) Str::uuid();
 
-        Log::info(
-            'Payment receipt retrieval request started.',
-            [
-                'request_id' => $requestId,
-                'user_id' => $request->user()?->id,
-                'payment_id' => $payment,
-                'ip' => $request->ip(),
-                'user_agent' => $request->userAgent(),
-            ]
-        );
+        Log::info('Payment receipt retrieval request started.', [
+            'request_id' => $requestId,
+            'user_id' => $request->user()?->id,
+            'payment_id' => $payment,
+            'ip' => $request->ip(),
+            'user_agent' => $request->userAgent(),
+        ]);
 
         try {
             $user = $request->user();
@@ -722,13 +522,8 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Retrieve Payment Within Authorized Scope
-            |--------------------------------------------------------------------------
-            */
-
-            $paymentModel = $this->authorizedPaymentQuery($user)
+            $paymentModel = $this->paymentAccessService
+                ->queryFor($user)
                 ->with([
                     'receipt.issuedBy',
                 ])
@@ -750,13 +545,7 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            // $this->authorize('view', $paymentModel);
-
-            /*
-            |--------------------------------------------------------------------------
-            | Payment Status
-            |--------------------------------------------------------------------------
-            */
+            $this->authorize('view', $paymentModel);
 
             if (! $paymentModel->isSuccessful()) {
                 Log::info(
@@ -776,45 +565,35 @@ class PaymentManagementController extends Controller
                 );
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Retrieve Existing Receipt
-            |--------------------------------------------------------------------------
-            */
-
             $receipt = $this->receiptService->getReceipt($paymentModel);
 
-            Log::info(
-                'Payment receipt retrieved successfully.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $user->id,
-                    'payment_id' => $paymentModel->id,
-                    'payment_number' => $paymentModel->payment_number,
-                    'receipt_id' => $receipt->id,
-                    'receipt_number' => $receipt->receipt_number,
-                    'issued_at' => $receipt->issued_at,
-                ]
-            );
+            Log::info('Payment receipt retrieved successfully.', [
+                'request_id' => $requestId,
+                'user_id' => $user->id,
+                'payment_id' => $paymentModel->id,
+                'payment_number' => $paymentModel->payment_number,
+                'receipt_id' => $receipt->id,
+                'receipt_number' => $receipt->receipt_number,
+                'issued_at' => $receipt->issued_at,
+            ]);
 
             return ApiResponse::success(
                 $receipt,
                 'Payment receipt retrieved successfully.'
             );
+        } catch (AuthorizationException $exception) {
+            throw $exception;
         } catch (Throwable $exception) {
-            Log::error(
-                'Payment receipt retrieval failed.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $request->user()?->id,
-                    'payment_id' => $payment,
-                    'exception' => $exception::class,
-                    'message' => $exception->getMessage(),
-                    'file' => $exception->getFile(),
-                    'line' => $exception->getLine(),
-                    'trace' => $exception->getTraceAsString(),
-                ]
-            );
+            Log::error('Payment receipt retrieval failed.', [
+                'request_id' => $requestId,
+                'user_id' => $request->user()?->id,
+                'payment_id' => $payment,
+                'exception' => $exception::class,
+                'message' => $exception->getMessage(),
+                'file' => $exception->getFile(),
+                'line' => $exception->getLine(),
+                'trace' => $exception->getTraceAsString(),
+            ]);
 
             return ApiResponse::error(
                 'Unable to retrieve payment receipt.',
@@ -836,16 +615,13 @@ class PaymentManagementController extends Controller
         $requestId = $request->header('X-Request-ID')
             ?? (string) Str::uuid();
 
-        Log::info(
-            'Payment receipt PDF download request started.',
-            [
-                'request_id' => $requestId,
-                'user_id' => $request->user()?->id,
-                'payment_id' => $payment,
-                'ip' => $request->ip(),
-                'user_agent' => $request->userAgent(),
-            ]
-        );
+        Log::info('Payment receipt PDF download request started.', [
+            'request_id' => $requestId,
+            'user_id' => $request->user()?->id,
+            'payment_id' => $payment,
+            'ip' => $request->ip(),
+            'user_agent' => $request->userAgent(),
+        ]);
 
         try {
             $user = $request->user();
@@ -863,13 +639,8 @@ class PaymentManagementController extends Controller
                 abort(401, 'Authentication is required.');
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Retrieve Payment Within Authorized Scope
-            |--------------------------------------------------------------------------
-            */
-
-            $paymentModel = $this->authorizedPaymentQuery($user)
+            $paymentModel = $this->paymentAccessService
+                ->queryFor($user)
                 ->with([
                     'receipt.issuedBy',
                     'invoice',
@@ -892,34 +663,30 @@ class PaymentManagementController extends Controller
                 abort(404, 'Payment not found.');
             }
 
-            // $this->authorize('view', $paymentModel);
+            $this->authorize('view', $paymentModel);
 
-            Log::info(
-                'Payment receipt PDF download started.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $user->id,
-                    'payment_id' => $paymentModel->id,
-                    'payment_number' => $paymentModel->payment_number,
-                    'receipt_number' => $paymentModel->receipt?->receipt_number,
-                ]
-            );
+            Log::info('Payment receipt PDF download started.', [
+                'request_id' => $requestId,
+                'user_id' => $user->id,
+                'payment_id' => $paymentModel->id,
+                'payment_number' => $paymentModel->payment_number,
+                'receipt_number' => $paymentModel->receipt?->receipt_number,
+            ]);
 
             return $this->receiptPdfService->download($paymentModel);
+        } catch (AuthorizationException $exception) {
+            throw $exception;
         } catch (Throwable $exception) {
-            Log::error(
-                'Payment receipt PDF download failed.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $request->user()?->id,
-                    'payment_id' => $payment,
-                    'exception' => $exception::class,
-                    'message' => $exception->getMessage(),
-                    'file' => $exception->getFile(),
-                    'line' => $exception->getLine(),
-                    'trace' => $exception->getTraceAsString(),
-                ]
-            );
+            Log::error('Payment receipt PDF download failed.', [
+                'request_id' => $requestId,
+                'user_id' => $request->user()?->id,
+                'payment_id' => $payment,
+                'exception' => $exception::class,
+                'message' => $exception->getMessage(),
+                'file' => $exception->getFile(),
+                'line' => $exception->getLine(),
+                'trace' => $exception->getTraceAsString(),
+            ]);
 
             abort(
                 500,
@@ -941,16 +708,13 @@ class PaymentManagementController extends Controller
         $requestId = $request->header('X-Request-ID')
             ?? (string) Str::uuid();
 
-        Log::info(
-            'Payment receipt PDF stream request started.',
-            [
-                'request_id' => $requestId,
-                'user_id' => $request->user()?->id,
-                'payment_id' => $payment,
-                'ip' => $request->ip(),
-                'user_agent' => $request->userAgent(),
-            ]
-        );
+        Log::info('Payment receipt PDF stream request started.', [
+            'request_id' => $requestId,
+            'user_id' => $request->user()?->id,
+            'payment_id' => $payment,
+            'ip' => $request->ip(),
+            'user_agent' => $request->userAgent(),
+        ]);
 
         try {
             $user = $request->user();
@@ -968,13 +732,8 @@ class PaymentManagementController extends Controller
                 abort(401, 'Authentication is required.');
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Retrieve Payment Within Authorized Scope
-            |--------------------------------------------------------------------------
-            */
-
-            $paymentModel = $this->authorizedPaymentQuery($user)
+            $paymentModel = $this->paymentAccessService
+                ->queryFor($user)
                 ->with([
                     'receipt.issuedBy',
                     'invoice',
@@ -997,34 +756,30 @@ class PaymentManagementController extends Controller
                 abort(404, 'Payment not found.');
             }
 
-            // $this->authorize('view', $paymentModel);
+            $this->authorize('view', $paymentModel);
 
-            Log::info(
-                'Payment receipt PDF stream started.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $user->id,
-                    'payment_id' => $paymentModel->id,
-                    'payment_number' => $paymentModel->payment_number,
-                    'receipt_number' => $paymentModel->receipt?->receipt_number,
-                ]
-            );
+            Log::info('Payment receipt PDF stream started.', [
+                'request_id' => $requestId,
+                'user_id' => $user->id,
+                'payment_id' => $paymentModel->id,
+                'payment_number' => $paymentModel->payment_number,
+                'receipt_number' => $paymentModel->receipt?->receipt_number,
+            ]);
 
             return $this->receiptPdfService->stream($paymentModel);
+        } catch (AuthorizationException $exception) {
+            throw $exception;
         } catch (Throwable $exception) {
-            Log::error(
-                'Payment receipt PDF stream failed.',
-                [
-                    'request_id' => $requestId,
-                    'user_id' => $request->user()?->id,
-                    'payment_id' => $payment,
-                    'exception' => $exception::class,
-                    'message' => $exception->getMessage(),
-                    'file' => $exception->getFile(),
-                    'line' => $exception->getLine(),
-                    'trace' => $exception->getTraceAsString(),
-                ]
-            );
+            Log::error('Payment receipt PDF stream failed.', [
+                'request_id' => $requestId,
+                'user_id' => $request->user()?->id,
+                'payment_id' => $payment,
+                'exception' => $exception::class,
+                'message' => $exception->getMessage(),
+                'file' => $exception->getFile(),
+                'line' => $exception->getLine(),
+                'trace' => $exception->getTraceAsString(),
+            ]);
 
             abort(
                 500,
