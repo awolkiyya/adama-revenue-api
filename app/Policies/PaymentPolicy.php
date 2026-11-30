@@ -29,8 +29,8 @@ class PaymentPolicy
     {
         return $this->hasPermission($user, 'payments.view')
             && (
-                $this->hasPermission($user, 'payments.view-own')
-                || $this->hasPermission($user, 'payments.view-any')
+                $this->hasPermission($user, 'payments.view_own')
+                || $this->hasPermission($user, 'payments.view_any')
             );
     }
 

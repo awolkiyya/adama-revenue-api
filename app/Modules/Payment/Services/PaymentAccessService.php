@@ -36,8 +36,8 @@ class PaymentAccessService
      */
     public function queryFor(User $user): Builder
     {
-        $canViewOwn = $user->can('payments.view-own');
-        $canViewAny = $user->can('payments.view-any');
+        $canViewOwn = $user->can('payments.view_own');
+        $canViewAny = $user->can('payments.view_any');
 
         /**
          * No visibility permission means no payment access.
