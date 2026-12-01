@@ -391,7 +391,7 @@ class PaymentManagementController extends Controller
         try {
             $user = $request->user();
 
-            if (! $user) {
+            if (!$user) {
                 Log::warning(
                     'Payment detail request rejected: unauthenticated.',
                     [
@@ -427,7 +427,7 @@ class PaymentManagementController extends Controller
                 ])
                 ->find($payment);
 
-            if (! $paymentModel) {
+            if (!$paymentModel) {
                 Log::warning(
                     'Payment detail request failed: payment not found or inaccessible.',
                     [

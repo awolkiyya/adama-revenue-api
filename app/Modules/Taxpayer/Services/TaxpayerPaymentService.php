@@ -168,7 +168,20 @@ class TaxpayerPaymentService
             ->where('id', $paymentId)
             ->where('citizen_id', $citizenId)
             ->with([
-                'invoice',
+                'invoice.items.service.revenueCode',
+                'invoice.items.assessmentService.assessment',
+                'invoice.items.paymentSchedule',
+                'invoice.citizen',
+                'citizen',
+                'processedBy',
+                'verifiedBy',
+                'cashDetails.receivedBy',
+                'bankTransferDetails.bankAccount',
+                'bankTransferDetails.verifiedBy',
+                'bankTransferDetails.files',
+                'onlineDetails.paymentProvider',
+                'receipt.issuedBy',
+                'files',
             ])
             ->first();
 
