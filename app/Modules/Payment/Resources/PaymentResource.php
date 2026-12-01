@@ -698,29 +698,30 @@ class PaymentResource extends JsonResource
         return (string) $value;
     }
 
+
     /**
-     * Return safe metadata for an attached file.
+     * Return safe metadata and the authorized endpoint for an attached file.
      *
-     * Private storage paths and direct storage URLs are intentionally
-     * excluded. Use the application's authorized file-opening flow.
+     * Private storage paths and direct storage URLs are intentionally excluded.
+     * Private files must be accessed through the authenticated API endpoint.
      */
     private function fileMetadata(mixed $file): array
     {
         return [
             'id' => $file->id,
+            'uuid' => (string) $file->uuid,
             'original_name' => $file->original_name,
             'mime_type' => $file->mime_type,
             'size' => $file->size,
             'category' => $file->category,
             'visibility' => $file->visibility,
 
-            'created_at' => $this->dateValue(
-                $file->created_at
-            ),
+            'url' => $file->id
+                ? url("/api/v1/private-file/{$file->uuid}/url")
+                : null,
 
-            'updated_at' => $this->dateValue(
-                $file->updated_at
-            ),
+            'created_at' => $this->dateValue($file->created_at),
+            'updated_at' => $this->dateValue($file->updated_at),
         ];
     }
 }
