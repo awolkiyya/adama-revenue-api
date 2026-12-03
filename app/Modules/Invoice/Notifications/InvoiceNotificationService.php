@@ -18,7 +18,7 @@ class InvoiceNotificationService
     |--------------------------------------------------------------------------
     */
 
-    private const DEFAULT_TAXPAYER_APP_URL = 'http://192.168.3.1:3000/en';
+    private const DEFAULT_TAXPAYER_APP_URL = 'https://staging.revenue.adamacity.gov.et/or';
 
     /*
     |--------------------------------------------------------------------------
