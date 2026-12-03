@@ -114,10 +114,10 @@ class PaymentScheduleService
     */
 
     private const FIRST_INSTALLMENT_REQUIRED_FIELD =
-        'FIRST_INSTALLMENT_REQUIRED';
+        'KAFFALTII_JALQABAA_DIRQAMA';
 
     private const PAYMENT_COMPLETION_YEARS_FIELD =
-        'PAYMENT_COMPLETION_YEARS';
+        'WAGGOOTA_KAFFALTII_XUMURUUF_ITTI_FUDHATAMU';
 
     /*
     |--------------------------------------------------------------------------
