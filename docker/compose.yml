@@ -1,5 +1,10 @@
 
 services:
+
+  # ==========================================================
+  # LARAVEL APPLICATION
+  # ==========================================================
+
   app:
     image: ${IMAGE:?IMAGE is required}
     restart: unless-stopped
@@ -14,6 +19,12 @@ services:
 
     volumes:
       - laravel-storage:/var/www/storage
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
     healthcheck:
       test:
@@ -35,13 +46,26 @@ services:
     networks:
       - backend
 
+
+  # ==========================================================
+  # LARAVEL QUEUE WORKER
+  # ==========================================================
+
   worker:
     image: ${IMAGE:?IMAGE is required}
     restart: unless-stopped
 
     working_dir: /var/www
 
-    command: php artisan queue:work --sleep=3 --tries=3 --timeout=90
+    command:
+      - php
+      - artisan
+      - queue:work
+      - redis
+      - --queue=payment-notifications,invoice-notifications,overdue-balances,default
+      - --sleep=3
+      - --tries=3
+      - --timeout=120
 
     environment:
       TZ: ${TZ:-Africa/Addis_Ababa}
@@ -50,8 +74,12 @@ services:
       - laravel-storage:/var/www/storage
 
     depends_on:
-      app:
+      postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+
+    stop_grace_period: 150s
 
     logging:
       driver: json-file
@@ -61,6 +89,11 @@ services:
 
     networks:
       - backend
+
+
+  # ==========================================================
+  # LARAVEL SCHEDULER
+  # ==========================================================
 
   scheduler:
     image: ${IMAGE:?IMAGE is required}
@@ -68,7 +101,10 @@ services:
 
     working_dir: /var/www
 
-    command: php artisan schedule:work
+    command:
+      - php
+      - artisan
+      - schedule:work
 
     environment:
       TZ: ${TZ:-Africa/Addis_Ababa}
@@ -77,8 +113,12 @@ services:
       - laravel-storage:/var/www/storage
 
     depends_on:
-      app:
+      postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+
+    stop_grace_period: 60s
 
     logging:
       driver: json-file
@@ -88,6 +128,11 @@ services:
 
     networks:
       - backend
+
+
+  # ==========================================================
+  # NGINX WEB SERVER
+  # ==========================================================
 
   nginx:
     image: ${NGINX_IMAGE:-nginx:1.28-alpine}
@@ -98,12 +143,21 @@ services:
 
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./public:/var/www/public:ro
       - laravel-storage:/var/www/storage:ro
 
     depends_on:
       app:
         condition: service_healthy
+
+    healthcheck:
+      test:
+        - CMD
+        - nginx
+        - -t
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
 
     logging:
       driver: json-file
@@ -114,6 +168,11 @@ services:
     networks:
       - backend
 
+
+  # ==========================================================
+  # POSTGRESQL DATABASE
+  # ==========================================================
+
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -122,6 +181,7 @@ services:
       POSTGRES_DB: ${DB_DATABASE:?DB_DATABASE is required}
       POSTGRES_USER: ${DB_USERNAME:?DB_USERNAME is required}
       POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+
       TZ: ${TZ:-Africa/Addis_Ababa}
       PGTZ: ${TZ:-Africa/Addis_Ababa}
 
@@ -146,11 +206,19 @@ services:
     networks:
       - backend
 
+
+  # ==========================================================
+  # REDIS
+  # ==========================================================
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
 
-    command: redis-server --appendonly yes
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
 
     volumes:
       - redis-data:/data
@@ -163,6 +231,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
 
     logging:
       driver: json-file
@@ -173,9 +242,19 @@ services:
     networks:
       - backend
 
+
+# ==========================================================
+# NETWORKS
+# ==========================================================
+
 networks:
   backend:
     driver: bridge
+
+
+# ==========================================================
+# PERSISTENT VOLUMES
+# ==========================================================
 
 volumes:
   postgres-data:
