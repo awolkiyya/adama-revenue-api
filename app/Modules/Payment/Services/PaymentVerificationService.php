@@ -12,8 +12,8 @@ use App\Models\User;
 use App\Modules\Payment\Contracts\PaymentProviderInterface;
 use App\Modules\Payment\DTOs\PaymentVerificationResult;
 use App\Modules\Payment\Factories\PaymentProviderFactory;
-use App\Jobs\SendPaymentNotificationJob;
 use App\Modules\Payment\Notifications\PaymentNotificationService;
+use App\Jobs\SendPaymentNotificationJob;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
@@ -41,6 +41,7 @@ class PaymentVerificationService
     public function __construct(
         protected PaymentProviderFactory $providerFactory,
         protected PaymentReceiptService $receiptService,
+        protected PaymentScheduleAllocationService $paymentScheduleAllocationService,
     ) {
     }
 
@@ -644,6 +645,22 @@ class PaymentVerificationService
          */
 
         $this->applyPaymentToInvoice(
+            $invoice
+        );
+
+        /*
+         * ---------------------------------------------------------
+         * Synchronize payment schedules
+         * ---------------------------------------------------------
+         *
+         * Recalculate installment allocations using all completed
+         * payments associated with the affected payment schedules.
+         *
+         * This runs inside the same database transaction as payment
+         * finalization and invoice recalculation.
+         */
+
+        $this->paymentScheduleAllocationService->syncForInvoice(
             $invoice
         );
 
