@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "7dfb077d5aefda6f4451e4728b5322c7",
+    "content-hash": "d7e90ba3a4d12bf50d54bf9fc589c1f3",
     "packages": [
         {
             "name": "andegna/calender",
@@ -197,7 +197,8 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-02-10T14:33:43+00:00"
+            "time": "2026-02-10T14:33:43+00:00",
+            "published-time": "2026-02-10T14:36:13+00:00"
         },
         {
             "name": "carbonphp/carbon-doctrine-types",
