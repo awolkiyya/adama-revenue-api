@@ -12,7 +12,6 @@ use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\User;
 use App\Modules\Payment\Notifications\PaymentNotificationService;
-use App\Modules\Payment\Services\PaymentAccessService;
 use App\Services\DocumentSequenceService;
 use App\Services\Storage\StorageService;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -53,6 +52,7 @@ class BankTransferService
         protected PaymentReceiptService $receiptService,
         protected StorageService $storageService,
         protected PaymentAccessService $paymentAccessService,
+        protected PaymentScheduleAllocationService $paymentScheduleAllocationService,
     ) {
     }
 
@@ -403,14 +403,14 @@ class BankTransferService
             /*
              * 4. Authorize before checking payment state or returning
              * an already-completed payment.
-             *
-             * This prevents unauthorized users from using the
-             * idempotent return to retrieve payment details.
              */
             Gate::authorize('verify', $payment);
 
             /*
              * 5. Idempotent completion.
+             *
+             * Do not modify completed financial records on a retry.
+             * Historical reconciliation is handled separately.
              */
             if ($this->isCompleted($payment)) {
                 return $payment->fresh([
@@ -551,19 +551,30 @@ class BankTransferService
             );
 
             /*
-             * 14. Apply completed payment to invoice.
+             * 14. Recalculate invoice financial state.
              */
             $this->applyPaymentToInvoice($invoice);
 
             /*
-             * 15. Determine successful-payment notification.
+             * 15. Synchronize payment schedules.
+             *
+             * This recalculates allocations from all completed payments.
+             * It is executed inside this transaction, so invoice and
+             * schedule financial changes commit or roll back together.
+             */
+            $this->paymentScheduleAllocationService->syncForInvoice(
+                $invoice
+            );
+
+            /*
+             * 16. Determine successful-payment notification.
              */
             $notificationType = $this->notificationTypeAfterPayment(
                 $invoice
             );
 
             /*
-             * 16. Dispatch successful-payment notification.
+             * 17. Dispatch successful-payment notification.
              */
             $this->dispatchNotification(
                 payment: $payment,
@@ -571,7 +582,7 @@ class BankTransferService
             );
 
             /*
-             * 17. Audit log.
+             * 18. Audit log.
              */
             Log::info(
                 'Bank transfer payment verified and completed.',
@@ -597,6 +608,7 @@ class BankTransferService
                     'invoice_status' =>
                         $invoice->status?->value ?? $invoice->status,
                     'notification_type' => $notificationType,
+                    'payment_schedule_sync' => 'COMPLETED',
                 ]
             );
 
@@ -892,9 +904,6 @@ class BankTransferService
 
     /**
      * Authorize access to the bank-transfer verification queue.
-     *
-     * Individual payment verification and rejection are authorized
-     * through PaymentPolicy using Gate::authorize().
      */
     protected function authorizeVerificationQueue(
         User $user,
@@ -947,7 +956,9 @@ class BankTransferService
 
             if ($status === 'VOID') {
                 throw ValidationException::withMessages([
-                    'This invoice has been voided and cannot receive a payment.',
+                    'invoice_id' => [
+                        'This invoice has been voided and cannot receive a payment.',
+                    ],
                 ]);
             }
 
