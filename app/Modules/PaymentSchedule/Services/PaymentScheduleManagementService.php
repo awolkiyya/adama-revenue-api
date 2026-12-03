@@ -1,3 +1,4 @@
+
 <?php
 
 namespace App\Modules\PaymentSchedule\Services;
@@ -12,6 +13,7 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 use Throwable;
 
 class PaymentScheduleManagementService
@@ -201,10 +203,7 @@ class PaymentScheduleManagementService
                 $schedule->amount_paid
             );
 
-            $remainingUnits = max(
-                $amountDueUnits - $amountPaidUnits,
-                0
-            );
+            $remainingUnits = $amountDueUnits - $amountPaidUnits;
 
             $invoiceItemCount = $schedule
                 ->invoiceItems
@@ -224,7 +223,7 @@ class PaymentScheduleManagementService
 
             $schedule->setAttribute(
                 'remaining_amount',
-                $this->unitsToDecimal($remainingUnits)
+                $this->unitsToDecimal(max($remainingUnits, 0))
             );
 
             $schedule->setAttribute(
@@ -276,6 +275,9 @@ class PaymentScheduleManagementService
      *
      * This is a calculated display state.
      * It does not change the persisted schedule status.
+     *
+     * The OVERDUE workflow status is deliberately kept separate
+     * from the financial payment state.
      */
     protected function resolvePaymentState(
         int $amountDueUnits,
@@ -284,17 +286,63 @@ class PaymentScheduleManagementService
         ?string $status,
         int $invoiceItemCount,
     ): string {
+        // --------------------------------------------------------
+        // 1. INVALID FINANCIAL VALUES
+        // --------------------------------------------------------
+
         if (
             $amountDueUnits < 0
             || $amountPaidUnits < 0
+            || $remainingUnits < 0
+            || $invoiceItemCount < 0
         ) {
             return 'INVALID_PAYMENT_DATA';
         }
+
+        // --------------------------------------------------------
+        // 2. OVERPAYMENT
+        // --------------------------------------------------------
 
         if ($amountPaidUnits > $amountDueUnits) {
             return 'OVERPAID';
         }
 
+        // --------------------------------------------------------
+        // 3. VERIFY FINANCIAL ARITHMETIC
+        // --------------------------------------------------------
+
+        if (
+            $remainingUnits !==
+            ($amountDueUnits - $amountPaidUnits)
+        ) {
+            return 'INVALID_PAYMENT_DATA';
+        }
+
+        // --------------------------------------------------------
+        // 4. PAYMENT WITHOUT INVOICE ITEM LINKAGE
+        // --------------------------------------------------------
+
+        /*
+         * Check this before PARTIALLY_PAID.
+         *
+         * Otherwise, the missing-linkage condition would never
+         * execute for an installment with amount_paid > 0.
+         */
+        if (
+            $amountPaidUnits > 0
+            && $invoiceItemCount === 0
+        ) {
+            return 'INVALID_PAYMENT_DATA';
+        }
+
+        // --------------------------------------------------------
+        // 5. INCONSISTENT PERSISTED PAID STATUS
+        // --------------------------------------------------------
+
+        /*
+         * Do not silently repair persisted financial data
+         * during a read operation.
+         */
         if (
             $status === 'PAID'
             && $remainingUnits > 0
@@ -302,24 +350,33 @@ class PaymentScheduleManagementService
             return 'INVALID_PAYMENT_DATA';
         }
 
+        // --------------------------------------------------------
+        // 6. NO AMOUNT DUE
+        // --------------------------------------------------------
+
         if ($amountDueUnits === 0) {
             return 'NO_AMOUNT_DUE';
         }
+
+        // --------------------------------------------------------
+        // 7. FULLY PAID
+        // --------------------------------------------------------
 
         if ($remainingUnits === 0) {
             return 'PAID';
         }
 
+        // --------------------------------------------------------
+        // 8. PARTIALLY PAID
+        // --------------------------------------------------------
+
         if ($amountPaidUnits > 0) {
             return 'PARTIALLY_PAID';
         }
 
-        if (
-            $invoiceItemCount === 0
-            && $amountPaidUnits > 0
-        ) {
-            return 'INVALID_PAYMENT_DATA';
-        }
+        // --------------------------------------------------------
+        // 9. UNPAID
+        // --------------------------------------------------------
 
         return 'UNPAID';
     }
@@ -462,10 +519,9 @@ class PaymentScheduleManagementService
                     amountPaidUnits: $this->decimalToUnits(
                         $schedule->amount_paid
                     ),
-                    remainingUnits: max(
+                    remainingUnits: (
                         $this->decimalToUnits($schedule->amount_due)
-                        - $this->decimalToUnits($schedule->amount_paid),
-                        0
+                        - $this->decimalToUnits($schedule->amount_paid)
                     ),
                     status: $this->statusValue($schedule->status),
                     invoiceItemCount: $schedule
@@ -660,11 +716,11 @@ class PaymentScheduleManagementService
                 // ------------------------------------------------
                 // 9. RETURN FRESH INVOICE
                 // ------------------------------------------------
-                //
-                // Do not load items.paymentSchedule unless that
-                // relationship and its database column exist.
-                //
-                // ------------------------------------------------
+
+                /*
+                 * Do not load items.paymentSchedule unless that
+                 * relationship and its database column exist.
+                 */
 
                 $freshInvoice = $invoice->fresh([
                     'items',
@@ -675,17 +731,23 @@ class PaymentScheduleManagementService
                     'issuer',
                 ]);
 
+                if (! $freshInvoice) {
+                    throw new \RuntimeException(
+                        'The issued invoice could not be reloaded.'
+                    );
+                }
+
                 Log::info('Invoice created and issued successfully', [
                     'assessment_service_id' => $assessmentService->id,
-                    'invoice_id' => $freshInvoice?->id,
-                    'invoice_number' => $freshInvoice?->invoice_number,
+                    'invoice_id' => $freshInvoice->id,
+                    'invoice_number' => $freshInvoice->invoice_number,
                     'invoice_status' =>
-                        $this->statusValue($freshInvoice?->status),
-                    'total_amount' => $freshInvoice?->total_amount,
+                        $this->statusValue($freshInvoice->status),
+                    'total_amount' => $freshInvoice->total_amount,
                     'selected_schedule_count' => $schedules->count(),
                 ]);
 
-                return $freshInvoice ?? $invoice;
+                return $freshInvoice;
             } catch (Throwable $e) {
                 Log::error('Invoice creation transaction failed', [
                     'assessment_service_id' => $assessmentServiceId,
@@ -698,7 +760,7 @@ class PaymentScheduleManagementService
 
                 throw $e;
             }
-        });
+        }, 3);
     }
 
     // ============================================================
@@ -784,7 +846,7 @@ class PaymentScheduleManagementService
      * - its principal is invalid
      * - its paid amount is invalid
      * - it is overpaid
-     * - it has no remaining principal
+     * - it has no remaining balance
      * - it has no due date
      * - it has recorded payments without invoice linkage
      */
@@ -978,6 +1040,9 @@ class PaymentScheduleManagementService
      *  10.2500 -> 102500
      *
      * Database DECIMAL(18,4) values are expected.
+     *
+     * Values with more than four fractional digits are rounded
+     * half-up to four decimal places.
      */
     protected function decimalToUnits(mixed $value): int
     {
@@ -992,7 +1057,7 @@ class PaymentScheduleManagementService
             $decimal,
             $matches
         )) {
-            throw new \InvalidArgumentException(
+            throw new InvalidArgumentException(
                 "Invalid financial decimal value: {$decimal}"
             );
         }
@@ -1003,21 +1068,38 @@ class PaymentScheduleManagementService
 
         $fraction = $matches[3] ?? '';
 
+        /*
+         * Reject values outside the supported integer range
+         * instead of allowing silent integer overflow.
+         */
+        $maxWhole = intdiv(PHP_INT_MAX, self::DECIMAL_SCALE);
+
+        if (
+            strlen(ltrim($whole, '0')) > strlen((string) $maxWhole)
+            || (
+                strlen(ltrim($whole, '0')) === strlen((string) $maxWhole)
+                && (float) $whole > $maxWhole
+            )
+        ) {
+            throw new InvalidArgumentException(
+                "Financial decimal value exceeds the supported integer range: {$decimal}"
+            );
+        }
+
         // Normalize to four decimal places.
-        $fraction = str_pad(
+        $normalizedFraction = str_pad(
             substr($fraction, 0, 4),
             4,
             '0'
         );
 
         $units = ((int) $whole * self::DECIMAL_SCALE)
-            + (int) $fraction;
+            + (int) $normalizedFraction;
 
-        // Round if more than four decimal places are supplied.
+        // Round half-up when additional decimal places exist.
         if (
-            isset($matches[3])
-            && strlen($matches[3]) > 4
-            && (int) $matches[3][4] >= 5
+            strlen($fraction) > 4
+            && (int) $fraction[4] >= 5
         ) {
             $units++;
         }
@@ -1034,6 +1116,12 @@ class PaymentScheduleManagementService
      */
     protected function unitsToDecimal(int $units): string
     {
+        if ($units === PHP_INT_MIN) {
+            throw new InvalidArgumentException(
+                'Financial amount exceeds the supported integer range.'
+            );
+        }
+
         $negative = $units < 0;
 
         $absolute = abs($units);
