@@ -11,8 +11,8 @@ use App\Models\CashPaymentDetail;
 use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\User;
-use App\Services\DocumentSequenceService;
 use App\Modules\Payment\Notifications\PaymentNotificationService;
+use App\Services\DocumentSequenceService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
@@ -36,7 +36,9 @@ class CashPaymentService
     public function __construct(
         protected DocumentSequenceService $documentSequenceService,
         protected PaymentReceiptService $receiptService,
-    ) {}
+        protected PaymentScheduleAllocationService $paymentScheduleAllocationService,
+    ) {
+    }
 
     /**
      * Record a cash payment as completed immediately.
@@ -187,11 +189,32 @@ class CashPaymentService
 
             /*
              * 7. Update authoritative invoice financial totals.
+             *
+             * Only COMPLETED payments are included.
              */
             $this->applyPaymentToInvoice($invoice);
 
             /*
-             * 8. Generate the official receipt.
+             * 8. Synchronize payment schedules.
+             *
+             * Recalculates schedule allocations from completed
+             * payments using invoice-item order:
+             *
+             *   1. line_number
+             *   2. id
+             *
+             * Scheduled and non-scheduled invoice items participate
+             * in the same allocation order.
+             *
+             * This runs inside the same transaction as the payment
+             * and invoice updates.
+             */
+            $this->paymentScheduleAllocationService->syncForInvoice(
+                $invoice
+            );
+
+            /*
+             * 9. Generate the official receipt.
              *
              * Receipt creation must use the actual implementation of
              * PaymentReceiptService and should enforce one receipt per
@@ -203,7 +226,7 @@ class CashPaymentService
             );
 
             /*
-             * 9. Determine notification type from the updated invoice.
+             * 10. Determine notification type from the updated invoice.
              */
             $invoice->refresh();
 
@@ -216,7 +239,7 @@ class CashPaymentService
                 : PaymentNotificationService::PAYMENT_PARTIALLY_PAID;
 
             /*
-             * 10. Dispatch only after the transaction commits.
+             * 11. Dispatch only after the transaction commits.
              */
             $this->dispatchPaymentNotificationAfterCommit(
                 payment: $payment,
@@ -224,7 +247,7 @@ class CashPaymentService
             );
 
             /*
-             * 11. Audit the completed operation.
+             * 12. Audit the completed operation.
              */
             Log::info('Cash payment completed.', [
                 'request_id' => $requestId,
@@ -241,6 +264,7 @@ class CashPaymentService
                 'invoice_paid_amount' => $invoice->paid_amount,
                 'invoice_balance_due' => $invoice->balance_due,
                 'invoice_status' => $this->invoiceStatus($invoice),
+                'payment_schedule_sync' => 'COMPLETED',
             ]);
 
             return $payment->fresh([
@@ -282,7 +306,7 @@ class CashPaymentService
 
         $this->validateCashPayment($payment);
 
-        if (! $user->can('view', $payment)) {
+        if (!$user->can('view', $payment)) {
             throw new AuthorizationException(
                 'You are not authorized to view this payment.'
             );
@@ -296,7 +320,7 @@ class CashPaymentService
      */
     protected function authorizeCashRecording(User $user): void
     {
-        if (! $user->can('payments.collect')) {
+        if (!$user->can('payments.collect')) {
             throw new AuthorizationException(
                 'You are not authorized to record cash payments.'
             );
@@ -355,7 +379,7 @@ class CashPaymentService
     {
         $status = $this->invoiceStatus($invoice);
 
-        if (! in_array($status, self::PAYABLE_INVOICE_STATUSES, true)) {
+        if (!in_array($status, self::PAYABLE_INVOICE_STATUSES, true)) {
             throw ValidationException::withMessages([
                 'invoice_id' => [
                     match ($status) {
@@ -569,7 +593,7 @@ class CashPaymentService
 
         $value = trim((string) $amount);
 
-        if (! preg_match('/^\d+(?:\.\d+)?$/', $value)) {
+        if (!preg_match('/^\d+(?:\.\d+)?$/', $value)) {
             throw ValidationException::withMessages([
                 'amount' => [
                     'The payment amount must be a valid decimal number.',
@@ -615,7 +639,7 @@ class CashPaymentService
 
         $value = trim((string) $amount);
 
-        if (! preg_match('/^-?\d+(?:\.\d+)?$/', $value)) {
+        if (!preg_match('/^-?\d+(?:\.\d+)?$/', $value)) {
             throw new RuntimeException('Invalid monetary value.');
         }
 
