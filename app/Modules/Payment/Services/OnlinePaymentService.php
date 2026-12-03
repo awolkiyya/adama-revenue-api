@@ -891,8 +891,7 @@ class OnlinePaymentService
                     |--------------------------------------------------------------------------
                     */
 
-                    $this->paymentScheduleAllocationService
-                        ->recalculateForInvoice($invoice);
+                    $this->paymentScheduleAllocationService->syncForInvoice($invoice);
 
                     /*
                     |--------------------------------------------------------------------------
