@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Policies;
 
 use App\Models\LeaseAmendment;
@@ -7,48 +9,27 @@ use App\Models\User;
 
 class LeaseAmendmentPolicy
 {
-    /**
-     * Workflow statuses used by the policy.
-     * Keep these in sync with the lease_amendments.status values
-     * returned by the API (and used by the frontend).
-     */
     private const DRAFT = 'DRAFT';
     private const PENDING_APPROVAL = 'PENDING_APPROVAL';
     private const APPROVED = 'APPROVED';
 
     /**
-     * =========================================================
-     * VIEW ANY LEASE AMENDMENTS
-     * =========================================================
+     * View the lease amendment listing.
      *
-     * Permission: lease_amendments.read
-     *
-     * Determines whether the user can retrieve or list
-     * lease amendment records.
-     *
-     * lease_amendments.view is reserved for accessing
-     * the Lease Amendment Management interface.
-     *
-     * The controller/query must still enforce organizational
-     * scope and any applicable data-access restrictions.
+     * Permission: lease_amendments.view
      */
     public function viewAny(User $user): bool
     {
         return $this->hasPermission(
             $user,
-            'lease_amendments.read'
+            'lease_amendments.view'
         );
     }
 
     /**
-     * =========================================================
-     * VIEW LEASE AMENDMENT
-     * =========================================================
+     * View an individual lease amendment.
      *
-     * Permission: lease_amendments.read
-     *
-     * Determines whether the user can retrieve an individual
-     * lease amendment and its details.
+     * Permission: lease_amendments.view
      */
     public function view(
         User $user,
@@ -56,20 +37,14 @@ class LeaseAmendmentPolicy
     ): bool {
         return $this->hasPermission(
             $user,
-            'lease_amendments.read'
+            'lease_amendments.view'
         );
     }
 
     /**
-     * =========================================================
-     * CREATE LEASE AMENDMENT
-     * =========================================================
+     * Create a lease amendment.
      *
      * Permission: lease_amendments.create
-     *
-     * The service/controller must additionally validate that
-     * the original lease or assessment is eligible for
-     * amendment.
      */
     public function create(User $user): bool
     {
@@ -80,16 +55,9 @@ class LeaseAmendmentPolicy
     }
 
     /**
-     * =========================================================
-     * UPDATE LEASE AMENDMENT
-     * =========================================================
+     * Update a draft lease amendment.
      *
      * Permission: lease_amendments.update
-     *
-     * Only draft amendments are editable.
-     *
-     * The service must enforce this workflow restriction
-     * independently of the policy.
      */
     public function update(
         User $user,
@@ -102,13 +70,9 @@ class LeaseAmendmentPolicy
     }
 
     /**
-     * =========================================================
-     * SUBMIT LEASE AMENDMENT
-     * =========================================================
+     * Submit a draft amendment for approval.
      *
      * Permission: lease_amendments.submit
-     *
-     * Only draft amendments may be submitted.
      */
     public function submit(
         User $user,
@@ -121,14 +85,9 @@ class LeaseAmendmentPolicy
     }
 
     /**
-     * =========================================================
-     * APPROVE LEASE AMENDMENT
-     * =========================================================
+     * Approve a pending amendment.
      *
      * Permission: lease_amendments.approve
-     *
-     * Only amendments awaiting approval (PENDING_APPROVAL)
-     * may be approved.
      */
     public function approve(
         User $user,
@@ -141,14 +100,9 @@ class LeaseAmendmentPolicy
     }
 
     /**
-     * =========================================================
-     * REJECT LEASE AMENDMENT
-     * =========================================================
+     * Reject a pending amendment.
      *
      * Permission: lease_amendments.reject
-     *
-     * Only amendments awaiting approval (PENDING_APPROVAL)
-     * may be rejected.
      */
     public function reject(
         User $user,
@@ -161,17 +115,9 @@ class LeaseAmendmentPolicy
     }
 
     /**
-     * =========================================================
-     * APPLY LEASE AMENDMENT
-     * =========================================================
+     * Apply an approved amendment.
      *
      * Permission: lease_amendments.apply
-     *
-     * Only approved amendments may be applied.
-     *
-     * The application service must validate the replacement
-     * assessment, financial schedules, existing balances,
-     * and transactional consistency before applying changes.
      */
     public function apply(
         User $user,
@@ -184,18 +130,9 @@ class LeaseAmendmentPolicy
     }
 
     /**
-     * =========================================================
-     * CANCEL LEASE AMENDMENT
-     * =========================================================
+     * Cancel an eligible amendment.
      *
      * Permission: lease_amendments.cancel
-     *
-     * Draft, pending-approval and approved amendments may be
-     * cancelled.
-     *
-     * Applied amendments cannot be cancelled through this
-     * operation. Financially effective changes require a
-     * separate controlled correction or reversal process.
      */
     public function cancel(
         User $user,
@@ -216,9 +153,7 @@ class LeaseAmendmentPolicy
     }
 
     /**
-     * =========================================================
-     * VIEW LEASE AMENDMENT HISTORY
-     * =========================================================
+     * View amendment history.
      *
      * Permission: lease_amendments.view_history
      */
@@ -233,14 +168,7 @@ class LeaseAmendmentPolicy
     }
 
     /**
-     * =========================================================
-     * PERMISSION CHECK
-     * =========================================================
-     *
-     * Centralized permission check for the api guard.
-     *
-     * This assumes the User model uses Spatie's
-     * HasRoles trait and the permission guard is api.
+     * Centralized API guard permission check.
      */
     protected function hasPermission(
         User $user,
