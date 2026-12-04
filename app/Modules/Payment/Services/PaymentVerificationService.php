@@ -6,6 +6,7 @@ namespace App\Modules\Payment\Services;
 
 use App\Enums\PaymentMethod;
 use App\Enums\PaymentStatus;
+use App\Jobs\SendPaymentNotificationJob;
 use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\User;
@@ -13,7 +14,6 @@ use App\Modules\Payment\Contracts\PaymentProviderInterface;
 use App\Modules\Payment\DTOs\PaymentVerificationResult;
 use App\Modules\Payment\Factories\PaymentProviderFactory;
 use App\Modules\Payment\Notifications\PaymentNotificationService;
-use App\Jobs\SendPaymentNotificationJob;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
@@ -21,17 +21,8 @@ use Throwable;
 
 class PaymentVerificationService
 {
-    /**
-     * Number of decimal places used for municipal
-     * financial calculations.
-     *
-     * BCMath is used for all financial calculations.
-     */
     protected const MONEY_SCALE = 4;
 
-    /**
-     * Invoice statuses that may receive a payment.
-     */
     protected const PAYABLE_INVOICE_STATUSES = [
         'ISSUED',
         'PARTIALLY_PAID',
@@ -47,71 +38,53 @@ class PaymentVerificationService
 
     /**
      * Verify a payment with its configured provider and finalize
-     * the municipal financial transaction when successful.
+     * the associated municipal financial transaction.
      *
-     * The provider is always queried independently.
-     *
-     * Browser callbacks/webhooks are only triggers.
-     *
-     * Flow:
-     *
-     * 1. Fast local idempotency check.
-     * 2. Resolve provider.
-     * 3. Verify with provider outside database transaction.
-     * 4. Start database transaction.
-     * 5. Lock payment.
-     * 6. Re-check payment state.
-     * 7. Validate provider result.
-     * 8. Apply provider result.
-     * 9. Commit.
-     * 10. Notification job runs only after commit.
+     * Already-completed payments are reconciled locally without
+     * making another external provider request.
      */
     public function verify(
         Payment $payment
     ): PaymentVerificationResult {
-        /*
-         * ---------------------------------------------------------
-         * 1. Fast idempotency check
-         * ---------------------------------------------------------
-         */
-
-        if ($payment->isSuccessful()) {
-            return $this->successfulResultFromPayment(
-                $payment,
-                'Payment has already been verified successfully.'
-            );
-        }
-
-        /*
-         * Do not downgrade a terminal payment.
-         */
-        if ($this->hasTerminalFailure($payment)) {
-            return $this->failedResultFromPayment(
-                $payment,
-                'Payment has already reached a terminal failed state.'
-            );
-        }
-
-        /*
-         * ---------------------------------------------------------
-         * Validate configured provider
-         * ---------------------------------------------------------
-         */
-
-        $configuredProvider = $payment->payment_provider;
-
-        if ($configuredProvider === null) {
-            throw new RuntimeException(
-                'The payment does not have a configured payment provider.'
-            );
-        }
-
         try {
             /*
              * -----------------------------------------------------
-             * 2. Resolve provider
+             * 1. Fast idempotency check
+             * -----------------------------------------------------
+             *
+             * Do not trust the supplied model as the authoritative
+             * payment state. It may be stale.
+             *
+             * Reconciliation reloads and locks the payment and
+             * invoice inside a database transaction.
+             */
+
+            if ($payment->isSuccessful()) {
+                return $this->reconcileCompletedPayment(
+                    $payment
+                );
+            }
+
+            if ($this->hasTerminalFailure($payment)) {
+                return $this->failedResultFromPayment(
+                    $payment,
+                    'Payment has already reached a terminal failed state.'
+                );
+            }
+
+            /*
+             * -----------------------------------------------------
+             * 2. Resolve configured provider
              * -----------------------------------------------------
              */
+
+            $configuredProvider = $payment->payment_provider;
+
+            if ($configuredProvider === null) {
+                throw new RuntimeException(
+                    'The payment does not have a configured payment provider.'
+                );
+            }
 
             /** @var PaymentProviderInterface $provider */
             $provider = $this->providerFactory->make(
@@ -123,32 +96,26 @@ class PaymentVerificationService
              * 3. Authoritative provider verification
              * -----------------------------------------------------
              *
-             * IMPORTANT:
-             *
-             * Never hold a database lock while calling an
-             * external provider.
+             * Never hold database locks while calling an external
+             * payment provider.
              */
+
             $result = $provider->verify($payment);
 
             /*
              * -----------------------------------------------------
              * 4. Finalization transaction
              * -----------------------------------------------------
-             *
-             * Retry the transaction up to three times for
-             * transient database deadlocks.
              */
+
             return DB::transaction(
                 function () use (
                     $payment,
                     $result
                 ): PaymentVerificationResult {
                     /*
-                     * -------------------------------------------------
-                     * 5. Lock payment
-                     * -------------------------------------------------
+                     * Lock payment first.
                      */
-
                     $lockedPayment = Payment::query()
                         ->whereKey($payment->getKey())
                         ->lockForUpdate()
@@ -162,17 +129,37 @@ class PaymentVerificationService
 
                     /*
                      * -------------------------------------------------
-                     * 6. Re-check payment state
+                     * 5. Re-check payment state
                      * -------------------------------------------------
                      *
-                     * This protects against two webhook/callback
-                     * requests verifying the same payment concurrently.
+                     * Another callback or verification request may
+                     * have completed this payment while the provider
+                     * request was in progress.
                      */
 
                     if ($lockedPayment->isSuccessful()) {
+                        $invoice = $lockedPayment->invoice()
+                            ->lockForUpdate()
+                            ->first();
+
+                        if (!$invoice instanceof Invoice) {
+                            throw new RuntimeException(
+                                'The invoice associated with this completed payment could not be found.'
+                            );
+                        }
+
+                        $this->paymentScheduleAllocationService
+                            ->syncForInvoice($invoice);
+
                         Log::info(
-                            'Payment was already completed before verification finalization.',
-                            $this->paymentLogContext($lockedPayment)
+                            'Installment schedules reconciled for an already-completed payment.',
+                            [
+                                ...$this->paymentLogContext(
+                                    $lockedPayment
+                                ),
+                                'invoice_id' => $invoice->id,
+                                'invoice_number' => $invoice->invoice_number,
+                            ]
                         );
 
                         return $this->successfulResultFromPayment(
@@ -197,22 +184,16 @@ class PaymentVerificationService
                     }
 
                     /*
-                     * -------------------------------------------------
-                     * Validate provider result
-                     * -------------------------------------------------
+                     * Validate normalized provider result.
                      */
-
                     $this->validateVerificationResult(
                         $lockedPayment,
                         $result
                     );
 
                     /*
-                     * -------------------------------------------------
-                     * 7. Apply provider result
-                     * -------------------------------------------------
+                     * Apply provider result.
                      */
-
                     return $this->applyVerificationResult(
                         $lockedPayment,
                         $result
@@ -224,28 +205,15 @@ class PaymentVerificationService
             Log::error(
                 'Payment verification failed.',
                 [
-                    'payment_id' =>
-                        $payment->getKey(),
-
-                    'payment_number' =>
-                        $payment->payment_number ?? null,
-
-                    'provider' =>
-                        $this->providerValue(
-                            $payment->payment_provider
-                        ),
-
-                    'provider_reference' =>
-                        $payment->provider_reference ?? null,
-
-                    'transaction_reference' =>
-                        $payment->transaction_reference ?? null,
-
-                    'exception' =>
-                        $exception::class,
-
-                    'message' =>
-                        $exception->getMessage(),
+                    'payment_id' => $payment->getKey(),
+                    'payment_number' => $payment->payment_number ?? null,
+                    'provider' => $this->providerValue(
+                        $payment->payment_provider
+                    ),
+                    'provider_reference' => $payment->provider_reference ?? null,
+                    'transaction_reference' => $payment->transaction_reference ?? null,
+                    'exception' => $exception::class,
+                    'message' => $exception->getMessage(),
                 ]
             );
 
@@ -254,19 +222,99 @@ class PaymentVerificationService
     }
 
     /**
-     * Validate the normalized provider result against
-     * the local payment.
+     * Reconcile installment schedules for an already-completed
+     * payment.
+     *
+     * This method repairs historical cases where a payment was
+     * completed but its installment schedules were not synchronized.
+     *
+     * It does not:
+     * - Contact the payment provider.
+     * - Change the payment status.
+     * - Create another receipt.
+     * - Send another notification.
+     *
+     * The payment and invoice are locked during reconciliation.
+     */
+    protected function reconcileCompletedPayment(
+        Payment $payment
+    ): PaymentVerificationResult {
+        return DB::transaction(
+            function () use ($payment): PaymentVerificationResult {
+                $lockedPayment = Payment::query()
+                    ->whereKey($payment->getKey())
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$lockedPayment) {
+                    throw new RuntimeException(
+                        'Payment could not be found during completed-payment reconciliation.'
+                    );
+                }
+
+                /*
+                 * The payment may have changed while this request
+                 * was waiting for the database lock.
+                 */
+                if (!$lockedPayment->isSuccessful()) {
+                    if ($this->hasTerminalFailure($lockedPayment)) {
+                        return $this->failedResultFromPayment(
+                            $lockedPayment,
+                            'Payment has already reached a terminal failed state.'
+                        );
+                    }
+
+                    throw new RuntimeException(
+                        'The payment is no longer in a completed state. Retry payment verification.'
+                    );
+                }
+
+                $invoice = $lockedPayment->invoice()
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$invoice instanceof Invoice) {
+                    throw new RuntimeException(
+                        'The invoice associated with this completed payment could not be found during installment reconciliation.'
+                    );
+                }
+
+                /*
+                 * Recalculate all affected schedules using all
+                 * completed payments associated with those schedules.
+                 */
+                $this->paymentScheduleAllocationService
+                    ->syncForInvoice($invoice);
+
+                Log::info(
+                    'Installment schedules reconciled for an already-completed payment.',
+                    [
+                        'payment_id' => $lockedPayment->id,
+                        'payment_number' => $lockedPayment->payment_number ?? null,
+                        'invoice_id' => $invoice->id,
+                        'invoice_number' => $invoice->invoice_number,
+                        'payment_status' => $this->enumOrStringValue(
+                            $lockedPayment->status
+                        ),
+                    ]
+                );
+
+                return $this->successfulResultFromPayment(
+                    $lockedPayment->refresh(),
+                    'Payment has already been verified successfully.'
+                );
+            },
+            3
+        );
+    }
+
+    /**
+     * Validate normalized provider result against local payment.
      */
     protected function validateVerificationResult(
         Payment $payment,
         PaymentVerificationResult $result
     ): void {
-        /*
-         * ---------------------------------------------------------
-         * Transaction reference validation
-         * ---------------------------------------------------------
-         */
-
         if (
             $result->transactionReference !== null
             && $payment->transaction_reference !== null
@@ -293,30 +341,15 @@ class PaymentVerificationService
             }
         }
 
-        /*
-         * ---------------------------------------------------------
-         * Successful payment validation
-         * ---------------------------------------------------------
-         */
-
         if (!$result->isSuccessful()) {
             return;
         }
 
-        /*
-         * A successful result must contain an amount.
-         */
         if ($result->amount === null) {
             throw new RuntimeException(
                 'The successful provider verification result does not contain a payment amount.'
             );
         }
-
-        /*
-         * ---------------------------------------------------------
-         * Validate positive amounts
-         * ---------------------------------------------------------
-         */
 
         $localAmount = $this->normalizeMoney(
             $payment->amount
@@ -350,12 +383,6 @@ class PaymentVerificationService
             );
         }
 
-        /*
-         * ---------------------------------------------------------
-         * Amount validation
-         * ---------------------------------------------------------
-         */
-
         if (
             bccomp(
                 $localAmount,
@@ -368,23 +395,13 @@ class PaymentVerificationService
             );
         }
 
-        /*
-         * ---------------------------------------------------------
-         * Currency validation
-         * ---------------------------------------------------------
-         */
-
         if ($result->currency !== null) {
             $localCurrency = strtoupper(
-                trim(
-                    (string) $payment->currency
-                )
+                trim((string) $payment->currency)
             );
 
             $providerCurrency = strtoupper(
-                trim(
-                    (string) $result->currency
-                )
+                trim((string) $result->currency)
             );
 
             if (
@@ -400,7 +417,7 @@ class PaymentVerificationService
     }
 
     /**
-     * Apply the normalized provider verification result.
+     * Apply normalized provider verification result.
      */
     protected function applyVerificationResult(
         Payment $payment,
@@ -431,20 +448,30 @@ class PaymentVerificationService
     }
 
     /**
-     * Mark payment as successfully completed and finalize
-     * the associated municipal financial transaction.
+     * Mark payment completed and finalize municipal financial
+     * transaction.
      */
     protected function markSuccessful(
         Payment $payment,
         PaymentVerificationResult $result
     ): PaymentVerificationResult {
         /*
-         * ---------------------------------------------------------
-         * Idempotency protection
-         * ---------------------------------------------------------
+         * Defensive idempotency protection.
          */
-
         if ($payment->isSuccessful()) {
+            $invoice = $payment->invoice()
+                ->lockForUpdate()
+                ->first();
+
+            if (!$invoice instanceof Invoice) {
+                throw new RuntimeException(
+                    'The invoice associated with this completed payment could not be found.'
+                );
+            }
+
+            $this->paymentScheduleAllocationService
+                ->syncForInvoice($invoice);
+
             return $this->successfulResultFromPayment(
                 $payment->refresh(),
                 'Payment has already been verified successfully.'
@@ -452,11 +479,8 @@ class PaymentVerificationService
         }
 
         /*
-         * ---------------------------------------------------------
-         * Lock invoice
-         * ---------------------------------------------------------
+         * Lock invoice.
          */
-
         $invoice = $payment->invoice()
             ->lockForUpdate()
             ->first();
@@ -468,11 +492,8 @@ class PaymentVerificationService
         }
 
         /*
-         * ---------------------------------------------------------
-         * Validate invoice state
-         * ---------------------------------------------------------
+         * Validate invoice state.
          */
-
         $invoiceStatus = $this->enumOrStringValue(
             $invoice->status
         );
@@ -488,13 +509,11 @@ class PaymentVerificationService
                 );
             }
 
-            if (
-                !in_array(
-                    $normalizedInvoiceStatus,
-                    self::PAYABLE_INVOICE_STATUSES,
-                    true
-                )
-            ) {
+            if (!in_array(
+                $normalizedInvoiceStatus,
+                self::PAYABLE_INVOICE_STATUSES,
+                true
+            )) {
                 throw new RuntimeException(
                     'The invoice is not in a payable state.'
                 );
@@ -502,27 +521,19 @@ class PaymentVerificationService
         }
 
         /*
-         * ---------------------------------------------------------
-         * Calculate authoritative outstanding balance
-         * ---------------------------------------------------------
+         * Calculate authoritative outstanding balance.
          */
-
-        $outstandingAmount =
-            $this->calculateOutstandingAmount(
-                $invoice
-            );
+        $outstandingAmount = $this->calculateOutstandingAmount(
+            $invoice
+        );
 
         $paymentAmount = $this->normalizeMoney(
-            $result->amount
-                ?? $payment->amount
+            $result->amount ?? $payment->amount
         );
 
         /*
-         * ---------------------------------------------------------
-         * Prevent overpayment
-         * ---------------------------------------------------------
+         * Prevent overpayment.
          */
-
         if (
             bccomp(
                 $paymentAmount,
@@ -533,26 +544,13 @@ class PaymentVerificationService
             Log::warning(
                 'Payment overpayment validation failed.',
                 [
-                    'payment_id' =>
-                        $payment->id,
-
-                    'payment_number' =>
-                        $payment->payment_number ?? null,
-
-                    'invoice_id' =>
-                        $invoice->id,
-
-                    'invoice_number' =>
-                        $invoice->invoice_number ?? null,
-
-                    'payment_amount' =>
-                        $paymentAmount,
-
-                    'outstanding_amount' =>
-                        $outstandingAmount,
-
-                    'money_scale' =>
-                        self::MONEY_SCALE,
+                    'payment_id' => $payment->id,
+                    'payment_number' => $payment->payment_number ?? null,
+                    'invoice_id' => $invoice->id,
+                    'invoice_number' => $invoice->invoice_number ?? null,
+                    'payment_amount' => $paymentAmount,
+                    'outstanding_amount' => $outstandingAmount,
+                    'money_scale' => self::MONEY_SCALE,
                 ]
             );
 
@@ -562,241 +560,106 @@ class PaymentVerificationService
         }
 
         /*
-         * ---------------------------------------------------------
-         * Update common Payment record
-         * ---------------------------------------------------------
+         * Update common payment record.
          */
+        $payment->status = PaymentStatus::COMPLETED;
 
-        $payment->status =
-            PaymentStatus::COMPLETED;
-
-        /*
-         * Store provider reference when available.
-         */
         if (
             $result->providerReference !== null
-            && trim(
-                (string) $result->providerReference
-            ) !== ''
+            && trim((string) $result->providerReference) !== ''
         ) {
-            $payment->provider_reference =
-                trim(
-                    (string) $result->providerReference
-                );
+            $payment->provider_reference = trim(
+                (string) $result->providerReference
+            );
         }
 
-        /*
-         * Store canonical transaction reference.
-         */
         if (
             $result->transactionReference !== null
-            && trim(
-                (string) $result->transactionReference
-            ) !== ''
+            && trim((string) $result->transactionReference) !== ''
         ) {
-            $payment->transaction_reference =
-                trim(
-                    (string) $result->transactionReference
-                );
+            $payment->transaction_reference = trim(
+                (string) $result->transactionReference
+            );
         }
 
-        /*
-         * Municipal verification/finalization timestamp.
-         */
         $payment->verified_at = now();
-
-        /*
-         * Successful payment cannot have a failure reason.
-         */
         $payment->failure_reason = null;
-
         $payment->save();
 
         /*
-         * ---------------------------------------------------------
-         * Update online payment details
-         * ---------------------------------------------------------
+         * Update provider-specific online payment details.
          */
-
         $this->updateOnlinePaymentDetails(
             $payment,
             $result
         );
 
-        /*
-         * Refresh payment after persistence.
-         */
         $payment->refresh();
 
         /*
-         * ---------------------------------------------------------
-         * Create official receipt
-         * ---------------------------------------------------------
+         * Create official receipt exactly once.
          */
-
         $this->createReceiptIfNecessary(
             $payment
         );
 
         /*
-         * ---------------------------------------------------------
-         * Recalculate invoice
-         * ---------------------------------------------------------
+         * Recalculate invoice.
          */
-
         $this->applyPaymentToInvoice(
             $invoice
         );
 
         /*
-         * ---------------------------------------------------------
-         * Synchronize payment schedules
-         * ---------------------------------------------------------
+         * Synchronize all affected payment schedules.
          *
-         * Recalculate installment allocations using all completed
-         * payments associated with the affected payment schedules.
-         *
-         * This runs inside the same database transaction as payment
-         * finalization and invoice recalculation.
+         * This is the critical multi-item allocation operation.
          */
-
-        $this->paymentScheduleAllocationService->syncForInvoice(
-            $invoice
-        );
+        $this->paymentScheduleAllocationService
+            ->syncForInvoice($invoice);
 
         /*
-         * ---------------------------------------------------------
-         * Reload final state
-         * ---------------------------------------------------------
+         * Reload final state.
          */
-
         $payment->refresh();
         $invoice->refresh();
 
         /*
-         * ---------------------------------------------------------
-         * Determine taxpayer notification
-         * ---------------------------------------------------------
-         *
-         * Exactly ONE successful-payment notification is sent.
-         *
-         * Example:
-         *
-         * Invoice total:       1,000
-         * Previous payments:     600
-         * Current payment:       200
-         * Remaining balance:     200
-         *
-         * SMS:
-         *
-         *     PAYMENT_PARTIALLY_PAID
-         *
-         * If remaining balance becomes zero:
-         *
-         *     PAYMENT_FULLY_PAID
-         *
-         * We intentionally do NOT send:
-         *
-         *     PAYMENT_RECEIVED
-         *
-         * plus:
-         *
-         *     PAYMENT_PARTIALLY_PAID
-         *
-         * because that would create two SMS messages for one payment.
+         * Determine one successful-payment notification.
          */
+        $notificationType = bccomp(
+            $this->normalizeMoney($invoice->balance_due),
+            '0',
+            self::MONEY_SCALE
+        ) === 0
+            ? PaymentNotificationService::PAYMENT_FULLY_PAID
+            : PaymentNotificationService::PAYMENT_PARTIALLY_PAID;
 
-        $notificationType =
-            bccomp(
-                $this->normalizeMoney(
-                    $invoice->balance_due
-                ),
-                '0',
-                self::MONEY_SCALE
-            ) === 0
-                ? PaymentNotificationService::PAYMENT_FULLY_PAID
-                : PaymentNotificationService::PAYMENT_PARTIALLY_PAID;
-
-        /*
-         * IMPORTANT:
-         *
-         * The SMS job is queued with afterCommit().
-         *
-         * Therefore:
-         *
-         *     DB transaction succeeds
-         *             ↓
-         *     database commits
-         *             ↓
-         *     SMS job becomes available
-         *
-         * If the financial transaction rolls back, the SMS
-         * notification is not dispatched.
-         */
         $this->dispatchPaymentNotification(
             payment: $payment,
             notificationType: $notificationType,
         );
 
-        /*
-         * ---------------------------------------------------------
-         * Logging
-         * ---------------------------------------------------------
-         */
-
         Log::info(
             'Payment successfully verified and finalized.',
             [
-                'payment_id' =>
-                    $payment->id,
-
-                'payment_number' =>
-                    $payment->payment_number ?? null,
-
-                'invoice_id' =>
-                    $invoice->id,
-
-                'invoice_number' =>
-                    $invoice->invoice_number ?? null,
-
-                'provider' =>
-                    $this->providerValue(
-                        $payment->payment_provider
-                    ),
-
-                'provider_reference' =>
-                    $payment->provider_reference,
-
-                'transaction_reference' =>
-                    $payment->transaction_reference,
-
-                'amount' =>
-                    $payment->amount,
-
-                'currency' =>
-                    $payment->currency,
-
-                'status' =>
-                    $this->enumOrStringValue(
-                        $payment->status
-                    ),
-
-                'verified_at' =>
-                    $payment->verified_at?->toISOString(),
-
-                'invoice_status' =>
-                    $this->enumOrStringValue(
-                        $invoice->status
-                    ),
-
-                'invoice_paid_amount' =>
-                    $invoice->paid_amount,
-
-                'invoice_balance_due' =>
-                    $invoice->balance_due,
-
-                'notification_type' =>
-                    $notificationType,
+                'payment_id' => $payment->id,
+                'payment_number' => $payment->payment_number ?? null,
+                'invoice_id' => $invoice->id,
+                'invoice_number' => $invoice->invoice_number ?? null,
+                'provider' => $this->providerValue(
+                    $payment->payment_provider
+                ),
+                'provider_reference' => $payment->provider_reference,
+                'transaction_reference' => $payment->transaction_reference,
+                'amount' => $payment->amount,
+                'currency' => $payment->currency,
+                'status' => $this->enumOrStringValue($payment->status),
+                'verified_at' => $payment->verified_at?->toISOString(),
+                'invoice_status' => $this->enumOrStringValue($invoice->status),
+                'invoice_paid_amount' => $invoice->paid_amount,
+                'invoice_balance_due' => $invoice->balance_due,
+                'notification_type' => $notificationType,
             ]
         );
 
@@ -808,8 +671,7 @@ class PaymentVerificationService
     }
 
     /**
-     * Dispatch taxpayer payment notification after
-     * successful database commit.
+     * Dispatch notification after database commit.
      */
     protected function dispatchPaymentNotification(
         Payment $payment,
@@ -818,14 +680,9 @@ class PaymentVerificationService
         Log::info(
             'Queueing payment notification after database commit.',
             [
-                'payment_id' =>
-                    $payment->id,
-
-                'payment_number' =>
-                    $payment->payment_number ?? null,
-
-                'notification_type' =>
-                    $notificationType,
+                'payment_id' => $payment->id,
+                'payment_number' => $payment->payment_number ?? null,
+                'notification_type' => $notificationType,
             ]
         );
 
@@ -837,8 +694,6 @@ class PaymentVerificationService
 
     /**
      * Update provider-specific online payment information.
-     *
-     * Provider-specific fields belong in online_payment_details.
      */
     protected function updateOnlinePaymentDetails(
         Payment $payment,
@@ -856,97 +711,51 @@ class PaymentVerificationService
             Log::error(
                 'Online payment detail record is missing during successful payment finalization.',
                 [
-                    'payment_id' =>
-                        $payment->id,
-
-                    'payment_number' =>
-                        $payment->payment_number ?? null,
-
-                    'provider' =>
-                        $this->providerValue(
-                            $payment->payment_provider
-                        ),
-
-                    'transaction_reference' =>
-                        $payment->transaction_reference,
+                    'payment_id' => $payment->id,
+                    'payment_number' => $payment->payment_number ?? null,
+                    'provider' => $this->providerValue(
+                        $payment->payment_provider
+                    ),
+                    'transaction_reference' => $payment->transaction_reference,
                 ]
             );
 
             return;
         }
 
-        /*
-         * Provider transaction ID.
-         */
         if (
             $result->transactionId !== null
-            && trim(
+            && trim((string) $result->transactionId) !== ''
+        ) {
+            $onlineDetails->provider_transaction_id = trim(
                 (string) $result->transactionId
-            ) !== ''
-        ) {
-            $onlineDetails->provider_transaction_id =
-                trim(
-                    (string) $result->transactionId
-                );
-        }
-
-        /*
-         * Provider status.
-         */
-        $providerStatus =
-            $this->providerStatusFromResult(
-                $result
             );
-
-        if ($providerStatus !== null) {
-            $onlineDetails->provider_status =
-                $providerStatus;
-        } else {
-            $onlineDetails->provider_status =
-                PaymentStatus::COMPLETED->value;
         }
 
-        /*
-         * IMPORTANT:
-         *
-         * Do not use now() as the provider paid_at timestamp.
-         *
-         * If the provider supplies a real paidAt timestamp,
-         * persist it.
-         *
-         * If it does not, preserve an already existing timestamp
-         * written by the webhook/callback layer.
-         */
+        $providerStatus = $this->providerStatusFromResult(
+            $result
+        );
+
+        $onlineDetails->provider_status = $providerStatus
+            ?? PaymentStatus::COMPLETED->value;
+
         if ($result->paidAt !== null) {
-            $onlineDetails->paid_at =
-                $result->paidAt;
+            $onlineDetails->paid_at = $result->paidAt;
         }
 
-        /*
-         * Provider-specific verification response.
-         */
-        $onlineDetails->provider_response =
-            $this->mergeProviderResponse(
-                $onlineDetails->provider_response,
-                $result->metadata
-            );
+        $onlineDetails->provider_response = $this->mergeProviderResponse(
+            $onlineDetails->provider_response,
+            $result->metadata
+        );
 
-        /*
-         * Preserve existing checkout reference.
-         */
         if (
-            empty(
-                $onlineDetails->checkout_reference
-            )
+            empty($onlineDetails->checkout_reference)
             && $result->providerReference !== null
-            && trim(
-                (string) $result->providerReference
-            ) !== ''
+            && trim((string) $result->providerReference) !== ''
         ) {
-            $onlineDetails->checkout_reference =
-                trim(
-                    (string) $result->providerReference
-                );
+            $onlineDetails->checkout_reference = trim(
+                (string) $result->providerReference
+            );
         }
 
         $onlineDetails->save();
@@ -954,59 +763,37 @@ class PaymentVerificationService
         Log::info(
             'Online payment details updated after successful verification.',
             [
-                'payment_id' =>
-                    $payment->id,
-
-                'payment_number' =>
-                    $payment->payment_number ?? null,
-
-                'online_payment_detail_id' =>
-                    $onlineDetails->id,
-
-                'provider' =>
-                    $this->providerValue(
-                        $payment->payment_provider
-                    ),
-
-                'provider_transaction_id' =>
-                    $onlineDetails->provider_transaction_id,
-
-                'provider_status' =>
-                    $onlineDetails->provider_status,
-
-                'paid_at' =>
-                    $onlineDetails->paid_at?->toISOString(),
+                'payment_id' => $payment->id,
+                'payment_number' => $payment->payment_number ?? null,
+                'online_payment_detail_id' => $onlineDetails->id,
+                'provider' => $this->providerValue(
+                    $payment->payment_provider
+                ),
+                'provider_transaction_id' => $onlineDetails->provider_transaction_id,
+                'provider_status' => $onlineDetails->provider_status,
+                'paid_at' => $onlineDetails->paid_at?->toISOString(),
             ]
         );
     }
 
     /**
-     * Create the official municipal receipt exactly once.
+     * Create official municipal receipt exactly once.
      */
     protected function createReceiptIfNecessary(
         Payment $payment
     ): void {
-        /*
-         * Idempotency check.
-         */
         if ($payment->receipt()->exists()) {
             Log::info(
                 'Receipt already exists for payment.',
                 [
-                    'payment_id' =>
-                        $payment->id,
-
-                    'payment_number' =>
-                        $payment->payment_number ?? null,
+                    'payment_id' => $payment->id,
+                    'payment_number' => $payment->payment_number ?? null,
                 ]
             );
 
             return;
         }
 
-        /*
-         * Online payments use processedBy as the receipt issuer.
-         */
         $paymentUser = $payment->processedBy;
 
         if (!$paymentUser instanceof User) {
@@ -1023,27 +810,17 @@ class PaymentVerificationService
         Log::info(
             'Official receipt created for payment.',
             [
-                'payment_id' =>
-                    $payment->id,
-
-                'payment_number' =>
-                    $payment->payment_number ?? null,
-
-                'receipt_id' =>
-                    $receipt->id,
-
-                'receipt_number' =>
-                    $receipt->receipt_number,
-
-                'issued_by' =>
-                    $receipt->issued_by,
+                'payment_id' => $payment->id,
+                'payment_number' => $payment->payment_number ?? null,
+                'receipt_id' => $receipt->id,
+                'receipt_number' => $receipt->receipt_number,
+                'issued_by' => $receipt->issued_by,
             ]
         );
     }
 
     /**
-     * Recalculate invoice financial state using COMPLETED
-     * payments only.
+     * Recalculate invoice financial state using COMPLETED payments.
      */
     protected function applyPaymentToInvoice(
         Invoice $invoice
@@ -1052,38 +829,21 @@ class PaymentVerificationService
             $invoice->total_amount
         );
 
-        /*
-         * Only completed payments affect invoice balances.
-         */
         $completedPayments = Payment::query()
-            ->where(
-                'invoice_id',
-                $invoice->id
-            )
-            ->where(
-                'status',
-                PaymentStatus::COMPLETED->value
-            )
-            ->get([
-                'amount',
-            ]);
+            ->where('invoice_id', $invoice->id)
+            ->where('status', PaymentStatus::COMPLETED->value)
+            ->get(['amount']);
 
         $paidAmount = '0.0000';
 
         foreach ($completedPayments as $completedPayment) {
             $paidAmount = bcadd(
                 $paidAmount,
-                $this->normalizeMoney(
-                    $completedPayment->amount
-                ),
+                $this->normalizeMoney($completedPayment->amount),
                 self::MONEY_SCALE
             );
         }
 
-        /*
-         * Never allow completed payments to exceed
-         * invoice total.
-         */
         if (
             bccomp(
                 $paidAmount,
@@ -1096,18 +856,12 @@ class PaymentVerificationService
             );
         }
 
-        /*
-         * Calculate remaining balance.
-         */
         $balanceDue = bcsub(
             $invoiceTotal,
             $paidAmount,
             self::MONEY_SCALE
         );
 
-        /*
-         * Prevent negative zero / precision artifacts.
-         */
         if (
             bccomp(
                 $balanceDue,
@@ -1118,15 +872,9 @@ class PaymentVerificationService
             $balanceDue = '0.0000';
         }
 
-        $invoice->paid_amount =
-            $paidAmount;
+        $invoice->paid_amount = $paidAmount;
+        $invoice->balance_due = $balanceDue;
 
-        $invoice->balance_due =
-            $balanceDue;
-
-        /*
-         * Invoice status.
-         */
         if (
             bccomp(
                 $balanceDue,
@@ -1134,27 +882,21 @@ class PaymentVerificationService
                 self::MONEY_SCALE
             ) === 0
         ) {
-            $invoice->status =
-                'PAID';
+            $invoice->status = 'PAID';
 
             if (!$invoice->paid_at) {
-                $invoice->paid_at =
-                    now();
+                $invoice->paid_at = now();
             }
         } else {
-            $invoice->status =
-                'PARTIALLY_PAID';
-
-            $invoice->paid_at =
-                null;
+            $invoice->status = 'PARTIALLY_PAID';
+            $invoice->paid_at = null;
         }
 
         $invoice->save();
     }
 
     /**
-     * Calculate invoice outstanding balance using
-     * COMPLETED payments only.
+     * Calculate outstanding invoice balance using COMPLETED payments.
      */
     protected function calculateOutstandingAmount(
         Invoice $invoice
@@ -1163,34 +905,21 @@ class PaymentVerificationService
             $invoice->total_amount
         );
 
-        $paidAmount = '0.0000';
-
         $completedPayments = Payment::query()
-            ->where(
-                'invoice_id',
-                $invoice->id
-            )
-            ->where(
-                'status',
-                PaymentStatus::COMPLETED->value
-            )
-            ->get([
-                'amount',
-            ]);
+            ->where('invoice_id', $invoice->id)
+            ->where('status', PaymentStatus::COMPLETED->value)
+            ->get(['amount']);
+
+        $paidAmount = '0.0000';
 
         foreach ($completedPayments as $completedPayment) {
             $paidAmount = bcadd(
                 $paidAmount,
-                $this->normalizeMoney(
-                    $completedPayment->amount
-                ),
+                $this->normalizeMoney($completedPayment->amount),
                 self::MONEY_SCALE
             );
         }
 
-        /*
-         * Protect against historical data corruption.
-         */
         if (
             bccomp(
                 $paidAmount,
@@ -1207,31 +936,22 @@ class PaymentVerificationService
             self::MONEY_SCALE
         );
 
-        if (
-            bccomp(
-                $outstanding,
-                '0',
-                self::MONEY_SCALE
-            ) <= 0
-        ) {
-            return '0.0000';
-        }
-
-        return $outstanding;
+        return bccomp(
+            $outstanding,
+            '0',
+            self::MONEY_SCALE
+        ) <= 0
+            ? '0.0000'
+            : $outstanding;
     }
 
     /**
      * Mark payment as failed.
-     *
-     * Failed payments do not affect invoice balances.
      */
     protected function markFailed(
         Payment $payment,
         PaymentVerificationResult $result
     ): void {
-        /*
-         * Never downgrade successful payment.
-         */
         if ($payment->isSuccessful()) {
             Log::warning(
                 'Attempted to mark successful payment as failed.',
@@ -1247,123 +967,64 @@ class PaymentVerificationService
             );
         }
 
-        /*
-         * Store terminal provider status.
-         */
-        $payment->status =
-            $result->status;
+        $payment->status = $result->status;
 
-        /*
-         * Provider reference.
-         */
         if (
             $result->providerReference !== null
-            && trim(
-                (string) $result->providerReference
-            ) !== ''
+            && trim((string) $result->providerReference) !== ''
         ) {
-            $payment->provider_reference =
-                trim(
-                    (string) $result->providerReference
-                );
+            $payment->provider_reference = trim(
+                (string) $result->providerReference
+            );
         }
 
-        /*
-         * Transaction reference.
-         */
         if (
             $result->transactionReference !== null
-            && trim(
-                (string) $result->transactionReference
-            ) !== ''
+            && trim((string) $result->transactionReference) !== ''
         ) {
-            $payment->transaction_reference =
-                trim(
-                    (string) $result->transactionReference
-                );
+            $payment->transaction_reference = trim(
+                (string) $result->transactionReference
+            );
         }
 
-        /*
-         * Failure reason.
-         */
-        $payment->failure_reason =
-            $result->message;
-
-        /*
-         * Failed payment is not municipally verified.
-         */
+        $payment->failure_reason = $result->message;
         $payment->verified_at = null;
-
         $payment->save();
 
-        /*
-         * Synchronize provider-specific state.
-         */
         $this->updateOnlinePaymentDetailsForNonSuccessfulResult(
             $payment,
             $result
         );
 
-        /*
-         * ---------------------------------------------------------
-         * Failure notification
-         * ---------------------------------------------------------
-         *
-         * Queue only after the transaction commits.
-         */
         $this->dispatchPaymentNotification(
             payment: $payment,
-            notificationType:
-                PaymentNotificationService::PAYMENT_FAILED,
+            notificationType: PaymentNotificationService::PAYMENT_FAILED,
         );
 
         Log::warning(
             'Payment verification returned failed status.',
             [
-                'payment_id' =>
-                    $payment->id,
-
-                'payment_number' =>
-                    $payment->payment_number ?? null,
-
-                'provider' =>
-                    $this->providerValue(
-                        $payment->payment_provider
-                    ),
-
-                'provider_reference' =>
-                    $payment->provider_reference,
-
-                'transaction_reference' =>
-                    $payment->transaction_reference,
-
-                'status' =>
-                    $this->enumOrStringValue(
-                        $payment->status
-                    ),
-
-                'failure_reason' =>
-                    $payment->failure_reason,
-
-                'notification_type' =>
-                    PaymentNotificationService::PAYMENT_FAILED,
+                'payment_id' => $payment->id,
+                'payment_number' => $payment->payment_number ?? null,
+                'provider' => $this->providerValue(
+                    $payment->payment_provider
+                ),
+                'provider_reference' => $payment->provider_reference,
+                'transaction_reference' => $payment->transaction_reference,
+                'status' => $this->enumOrStringValue($payment->status),
+                'failure_reason' => $payment->failure_reason,
+                'notification_type' => PaymentNotificationService::PAYMENT_FAILED,
             ]
         );
     }
 
     /**
-     * Keep payment pending when the provider cannot yet
-     * determine a final state.
-     *
-     * No notification is sent for pending.
+     * Keep payment pending when provider cannot determine final state.
      */
     protected function markPending(
         Payment $payment,
         PaymentVerificationResult $result
     ): void {
-        /*
-         * Never downgrade completed payment.
-         */
         if ($payment->isSuccessful()) {
             Log::info(
                 'Provider returned pending result for an already successful payment.',
@@ -1379,90 +1040,46 @@ class PaymentVerificationService
             );
         }
 
-        $payment->status =
-            $result->status;
+        $payment->status = $result->status;
 
-        /*
-         * Provider reference.
-         */
         if (
             $result->providerReference !== null
-            && trim(
-                (string) $result->providerReference
-            ) !== ''
+            && trim((string) $result->providerReference) !== ''
         ) {
-            $payment->provider_reference =
-                trim(
-                    (string) $result->providerReference
-                );
+            $payment->provider_reference = trim(
+                (string) $result->providerReference
+            );
         }
 
-        /*
-         * Transaction reference.
-         */
         if (
             $result->transactionReference !== null
-            && trim(
-                (string) $result->transactionReference
-            ) !== ''
+            && trim((string) $result->transactionReference) !== ''
         ) {
-            $payment->transaction_reference =
-                trim(
-                    (string) $result->transactionReference
-                );
+            $payment->transaction_reference = trim(
+                (string) $result->transactionReference
+            );
         }
 
-        /*
-         * Pending is not a failure.
-         */
-        $payment->failure_reason =
-            null;
-
-        /*
-         * Pending is not municipally verified.
-         */
-        $payment->verified_at =
-            null;
-
+        $payment->failure_reason = null;
+        $payment->verified_at = null;
         $payment->save();
 
-        /*
-         * Synchronize provider-specific state.
-         */
         $this->updateOnlinePaymentDetailsForNonSuccessfulResult(
             $payment,
             $result
         );
 
-        /*
-         * No SMS for PENDING.
-         *
-         * Providers can return PENDING repeatedly.
-         */
         Log::info(
             'Payment remains pending after provider verification.',
             [
-                'payment_id' =>
-                    $payment->id,
-
-                'payment_number' =>
-                    $payment->payment_number ?? null,
-
-                'provider' =>
-                    $this->providerValue(
-                        $payment->payment_provider
-                    ),
-
-                'provider_reference' =>
-                    $payment->provider_reference,
-
-                'transaction_reference' =>
-                    $payment->transaction_reference,
-
-                'status' =>
-                    $this->enumOrStringValue(
-                        $payment->status
-                    ),
+                'payment_id' => $payment->id,
+                'payment_number' => $payment->payment_number ?? null,
+                'provider' => $this->providerValue(
+                    $payment->payment_provider
+                ),
+                'provider_reference' => $payment->provider_reference,
+                'transaction_reference' => $payment->transaction_reference,
+                'status' => $this->enumOrStringValue($payment->status),
             ]
         );
     }
@@ -1486,99 +1103,60 @@ class PaymentVerificationService
             Log::error(
                 'Online payment detail record is missing while synchronizing provider verification result.',
                 [
-                    'payment_id' =>
-                        $payment->id,
-
-                    'payment_number' =>
-                        $payment->payment_number ?? null,
-
-                    'provider' =>
-                        $this->providerValue(
-                            $payment->payment_provider
-                        ),
+                    'payment_id' => $payment->id,
+                    'payment_number' => $payment->payment_number ?? null,
+                    'provider' => $this->providerValue(
+                        $payment->payment_provider
+                    ),
                 ]
             );
 
             return;
         }
 
-        /*
-         * Provider transaction ID.
-         */
         if (
             $result->transactionId !== null
-            && trim(
+            && trim((string) $result->transactionId) !== ''
+        ) {
+            $onlineDetails->provider_transaction_id = trim(
                 (string) $result->transactionId
-            ) !== ''
-        ) {
-            $onlineDetails->provider_transaction_id =
-                trim(
-                    (string) $result->transactionId
-                );
+            );
         }
 
-        /*
-         * Provider status.
-         */
-        $providerStatus =
-            $this->providerStatusFromResult(
-                $result
-            );
+        $providerStatus = $this->providerStatusFromResult(
+            $result
+        );
 
-        if ($providerStatus !== null) {
-            $onlineDetails->provider_status =
-                $providerStatus;
-        } else {
-            $onlineDetails->provider_status =
-                $result->status->value;
-        }
+        $onlineDetails->provider_status = $providerStatus
+            ?? $result->status->value;
 
-        /*
-         * Pending/failed transactions are not paid.
-         */
-        $onlineDetails->paid_at =
-            null;
+        $onlineDetails->paid_at = null;
 
-        /*
-         * Provider response.
-         */
-        $onlineDetails->provider_response =
-            $this->mergeProviderResponse(
-                $onlineDetails->provider_response,
-                $result->metadata
-            );
+        $onlineDetails->provider_response = $this->mergeProviderResponse(
+            $onlineDetails->provider_response,
+            $result->metadata
+        );
 
-        /*
-         * Preserve provider reference as checkout reference
-         * if currently empty.
-         */
         if (
-            empty(
-                $onlineDetails->checkout_reference
-            )
+            empty($onlineDetails->checkout_reference)
             && $result->providerReference !== null
-            && trim(
-                (string) $result->providerReference
-            ) !== ''
+            && trim((string) $result->providerReference) !== ''
         ) {
-            $onlineDetails->checkout_reference =
-                trim(
-                    (string) $result->providerReference
-                );
+            $onlineDetails->checkout_reference = trim(
+                (string) $result->providerReference
+            );
         }
 
         $onlineDetails->save();
     }
 
     /**
-     * Verify a payment using its provider reference.
+     * Verify payment using provider reference.
      */
     public function verifyByReference(
         string $providerReference
     ): PaymentVerificationResult {
-        $providerReference = trim(
-            $providerReference
-        );
+        $providerReference = trim($providerReference);
 
         if ($providerReference === '') {
             throw new RuntimeException(
@@ -1587,10 +1165,7 @@ class PaymentVerificationService
         }
 
         $payment = Payment::query()
-            ->where(
-                'provider_reference',
-                $providerReference
-            )
+            ->where('provider_reference', $providerReference)
             ->first();
 
         if (!$payment) {
@@ -1599,13 +1174,11 @@ class PaymentVerificationService
             );
         }
 
-        return $this->verify(
-            $payment
-        );
+        return $this->verify($payment);
     }
 
     /**
-     * Build successful DTO from an already-completed payment.
+     * Build successful DTO from completed payment.
      */
     protected function successfulResultFromPayment(
         Payment $payment,
@@ -1615,70 +1188,41 @@ class PaymentVerificationService
         $onlineDetails = null;
 
         if ($this->isOnlinePayment($payment)) {
-            $onlineDetails =
-                $payment->relationLoaded('onlineDetails')
-                    ? $payment->onlineDetails
-                    : $payment->onlineDetails()->first();
+            $onlineDetails = $payment->relationLoaded('onlineDetails')
+                ? $payment->onlineDetails
+                : $payment->onlineDetails()->first();
         }
 
-        $paidAt =
-            $source?->paidAt
+        $paidAt = $source?->paidAt
             ?? $onlineDetails?->paid_at;
 
-        $transactionId =
-            $source?->transactionId
+        $transactionId = $source?->transactionId
             ?? $onlineDetails?->provider_transaction_id;
 
-        $metadata =
-            is_array(
-                $onlineDetails?->provider_response
-            )
-                ? $onlineDetails->provider_response
-                : [];
+        $metadata = is_array($onlineDetails?->provider_response)
+            ? $onlineDetails->provider_response
+            : [];
 
         return PaymentVerificationResult::success(
-            status:
-                PaymentStatus::COMPLETED,
-
-            transactionReference:
-                $payment->transaction_reference,
-
-            transactionId:
-                $transactionId,
-
-            providerReference:
-                $payment->provider_reference,
-
-            amount:
-                $payment->amount !== null
-                    ? (float) $payment->amount
-                    : null,
-
-            currency:
-                $payment->currency !== null
-                    ? strtoupper(
-                        trim(
-                            (string) $payment->currency
-                        )
-                    )
-                    : null,
-
-            paidAt:
-                $paidAt,
-
-            metadata:
-                $metadata,
-
-            message:
-                $message,
-
-            providerCode:
-                $source?->providerCode,
+            status: PaymentStatus::COMPLETED,
+            transactionReference: $payment->transaction_reference,
+            transactionId: $transactionId,
+            providerReference: $payment->provider_reference,
+            amount: $payment->amount !== null
+                ? (float) $payment->amount
+                : null,
+            currency: $payment->currency !== null
+                ? strtoupper(trim((string) $payment->currency))
+                : null,
+            paidAt: $paidAt,
+            metadata: $metadata,
+            message: $message,
+            providerCode: $source?->providerCode,
         );
     }
 
     /**
-     * Create failed DTO from an already-terminal failed payment.
+     * Create failed DTO from terminal failed payment.
      */
     protected function failedResultFromPayment(
         Payment $payment,
@@ -1687,53 +1231,31 @@ class PaymentVerificationService
         $onlineDetails = null;
 
         if ($this->isOnlinePayment($payment)) {
-            $onlineDetails =
-                $payment->relationLoaded('onlineDetails')
-                    ? $payment->onlineDetails
-                    : $payment->onlineDetails()->first();
+            $onlineDetails = $payment->relationLoaded('onlineDetails')
+                ? $payment->onlineDetails
+                : $payment->onlineDetails()->first();
         }
 
         return PaymentVerificationResult::failed(
-            status:
-                $payment->status,
-
-            message:
-                $message,
-
-            transactionReference:
-                $payment->transaction_reference,
-
-            transactionId:
-                $onlineDetails?->provider_transaction_id,
-
-            providerReference:
-                $payment->provider_reference,
-
-            amount:
-                $payment->amount !== null
-                    ? (float) $payment->amount
-                    : null,
-
-            currency:
-                $payment->currency !== null
-                    ? strtoupper(
-                        trim(
-                            (string) $payment->currency
-                        )
-                    )
-                    : null,
-
-            metadata:
-                is_array(
-                    $onlineDetails?->provider_response
-                )
-                    ? $onlineDetails->provider_response
-                    : [],
+            status: $payment->status,
+            message: $message,
+            transactionReference: $payment->transaction_reference,
+            transactionId: $onlineDetails?->provider_transaction_id,
+            providerReference: $payment->provider_reference,
+            amount: $payment->amount !== null
+                ? (float) $payment->amount
+                : null,
+            currency: $payment->currency !== null
+                ? strtoupper(trim((string) $payment->currency))
+                : null,
+            metadata: is_array($onlineDetails?->provider_response)
+                ? $onlineDetails->provider_response
+                : [],
         );
     }
 
     /**
-     * Determine whether the payment is online.
+     * Determine whether payment is online.
      */
     protected function isOnlinePayment(
         Payment $payment
@@ -1744,18 +1266,12 @@ class PaymentVerificationService
             return $method === PaymentMethod::ONLINE;
         }
 
-        return strtoupper(
-            trim(
-                (string) $method
-            )
-        ) === PaymentMethod::ONLINE->value;
+        return strtoupper(trim((string) $method))
+            === PaymentMethod::ONLINE->value;
     }
 
     /**
-     * Determine whether a payment has reached
-     * a terminal failure state.
-     *
-     * Explicitly handles all terminal non-success states.
+     * Determine whether payment has reached terminal failure.
      */
     protected function hasTerminalFailure(
         Payment $payment
@@ -1776,11 +1292,7 @@ class PaymentVerificationService
         }
 
         return in_array(
-            strtoupper(
-                trim(
-                    (string) $status
-                )
-            ),
+            strtoupper(trim((string) $status)),
             [
                 PaymentStatus::FAILED->value,
                 PaymentStatus::CANCELLED->value,
@@ -1792,29 +1304,17 @@ class PaymentVerificationService
     }
 
     /**
-     * Extract the provider's original/normalized status
-     * from verification metadata.
+     * Extract provider status from verification metadata.
      */
     protected function providerStatusFromResult(
         PaymentVerificationResult $result
     ): ?string {
-        $status =
-            $result->metadata['verification']['status']
-            ?? null;
+        $status = $result->metadata['verification']['status'] ?? null;
 
-        if (
-            is_string($status)
-            || is_numeric($status)
-        ) {
-            $status = strtoupper(
-                trim(
-                    (string) $status
-                )
-            );
+        if (is_string($status) || is_numeric($status)) {
+            $status = strtoupper(trim((string) $status));
 
-            return $status !== ''
-                ? $status
-                : null;
+            return $status !== '' ? $status : null;
         }
 
         return null;
@@ -1827,15 +1327,8 @@ class PaymentVerificationService
         mixed $existing,
         mixed $new
     ): array {
-        $existingArray =
-            is_array($existing)
-                ? $existing
-                : [];
-
-        $newArray =
-            is_array($new)
-                ? $new
-                : [];
+        $existingArray = is_array($existing) ? $existing : [];
+        $newArray = is_array($new) ? $new : [];
 
         if ($existingArray === []) {
             return $newArray;
@@ -1865,13 +1358,9 @@ class PaymentVerificationService
             return (string) $provider->value;
         }
 
-        $value = trim(
-            (string) $provider
-        );
+        $value = trim((string) $provider);
 
-        return $value !== ''
-            ? $value
-            : null;
+        return $value !== '' ? $value : null;
     }
 
     /**
@@ -1888,13 +1377,9 @@ class PaymentVerificationService
             return (string) $value->value;
         }
 
-        $value = trim(
-            (string) $value
-        );
+        $value = trim((string) $value);
 
-        return $value !== ''
-            ? $value
-            : null;
+        return $value !== '' ? $value : null;
     }
 
     /**
@@ -1927,29 +1412,9 @@ class PaymentVerificationService
             );
         }
 
-        $value = trim(
-            (string) $value
-        );
+        $value = trim((string) $value);
 
-        /*
-         * Accepted:
-         *
-         * 100
-         * 100.5
-         * 100.50
-         * 100.5000
-         * -100
-         *
-         * Negative values are syntactically accepted here because
-         * this is a generic monetary normalization helper.
-         *
-         * Payment-specific positive-value validation is performed
-         * separately.
-         */
-        if (!preg_match(
-            '/^-?\d+(?:\.\d{1,4})?$/',
-            $value
-        )) {
+        if (!preg_match('/^-?\d+(?:\.\d{1,4})?$/', $value)) {
             throw new RuntimeException(
                 'Invalid monetary value.'
             );
@@ -1963,45 +1428,21 @@ class PaymentVerificationService
     }
 
     /**
-     * Build consistent and privacy-conscious payment
-     * logging context.
-     *
-     * Never log:
-     *
-     * - payer email
-     * - payer phone
-     * - access tokens
-     * - provider secrets
-     * - full provider payloads
+     * Build consistent and privacy-conscious payment log context.
      */
     protected function paymentLogContext(
         Payment $payment
     ): array {
         return [
-            'payment_id' =>
-                $payment->id,
-
-            'payment_number' =>
-                $payment->payment_number ?? null,
-
-            'provider' =>
-                $this->providerValue(
-                    $payment->payment_provider
-                ),
-
-            'provider_reference' =>
-                $payment->provider_reference ?? null,
-
-            'transaction_reference' =>
-                $payment->transaction_reference ?? null,
-
-            'status' =>
-                $this->enumOrStringValue(
-                    $payment->status
-                ),
-
-            'verified_at' =>
-                $payment->verified_at?->toISOString(),
+            'payment_id' => $payment->id,
+            'payment_number' => $payment->payment_number ?? null,
+            'provider' => $this->providerValue(
+                $payment->payment_provider
+            ),
+            'provider_reference' => $payment->provider_reference ?? null,
+            'transaction_reference' => $payment->transaction_reference ?? null,
+            'status' => $this->enumOrStringValue($payment->status),
+            'verified_at' => $payment->verified_at?->toISOString(),
         ];
     }
 }
